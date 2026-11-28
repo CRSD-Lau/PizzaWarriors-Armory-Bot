@@ -9,7 +9,7 @@ import { SkillError, resolveLocalDateTime } from "./raid-helper-event.mjs";
 
 const RH = "https://raid-helper.xyz/api/v4";
 const DISCORD = "https://discord.com/api/v10";
-const ADAPTER_VERSION = "pizza-core-rollover/12";
+const ADAPTER_VERSION = "pizza-core-rollover/13";
 const DEFAULT_CONFIG = resolve(dirname(fileURLToPath(import.meta.url)), "..", "config.pizza-core.local.json");
 const ID = /^\d{16,22}$/;
 const ENV = /^[A-Z_][A-Z0-9_]*$/;
@@ -486,19 +486,29 @@ function arrayFrom(payload, names) {
 async function candidates(config, target, apiKey, token, fetchImpl, predecessorId) {
   const found = new Map();
   const seenRows = new Set();
+  let expectedPages;
   for (let page = 1; page <= 10; page++) {
-    // Forum events report their thread ID as channelId. A parent-forum
-    // ChannelFilter could hide them, so filter by exact time and verify parent
-    // ownership through Discord before adopting any candidate.
-    const payload = await request(`${RH}/servers/${config.guildId}/events`, { headers: { Authorization: apiKey, Page: String(page), IncludeSignUps: "false", StartTimeFilter: String(target.start.epochSeconds - 1), EndTimeFilter: String(target.start.epochSeconds + 1) }, fetchImpl });
+    // EndTimeFilter limits the event's end, so it can hide exact-start rivals
+    // of any duration. Check the start locally and resolve the forum in Discord
+    // because Raid-Helper reports forum events by thread ID.
+    const payload = await request(`${RH}/servers/${config.guildId}/events`, { headers: { Authorization: apiKey, Page: String(page), IncludeSignUps: "false", StartTimeFilter: String(target.start.epochSeconds - 1) }, fetchImpl });
     const rows = arrayFrom(payload, ["postedEvents", "events"]);
+    const { currentPage, pages, eventsTransmitted } = payload;
+    const invalidPage = (currentPage !== undefined || pages !== undefined) &&
+      (currentPage !== page || !Number.isSafeInteger(pages) || pages < page || (!rows.length && page < pages));
+    if (invalidPage || (page > 1 && pages !== expectedPages) || (eventsTransmitted !== undefined && eventsTransmitted !== rows.length)) {
+      fail("EVENT_PAGINATION_UNCERTAIN", "Raid-Helper returned inconsistent event-list pagination. Do not treat an incomplete lookup as proof of absence.");
+    }
+    expectedPages = pages;
     if (!rows.length) return [...found.values()];
     let freshRows = 0;
     for (const row of rows) {
       const id = eventId(row);
       if (!ID.test(id)) fail("MISSING_EVENT_ID", "Raid-Helper listed an event without a valid ID.");
+      const start = eventStart(row);
+      if (!Number.isSafeInteger(start) || start <= 0) fail("UNEXPECTED_PROVIDER_RESPONSE", "Raid-Helper listed an event without a valid start time.");
       if (!seenRows.has(id)) { seenRows.add(id); freshRows++; }
-      if (eventStart(row) !== target.start.epochSeconds) continue;
+      if (start !== target.start.epochSeconds) continue;
       if (found.has(id)) continue;
       let thread;
       try { thread = await discordGet(`/channels/${id}`, token, fetchImpl); } catch (error) {
@@ -521,7 +531,7 @@ async function candidates(config, target, apiKey, token, fetchImpl, predecessorI
       if (thread.parent_id === config.forum.id && !retiredCanary) found.set(id, row);
     }
     if (page > 1 && !freshRows) fail("EVENT_PAGINATION_UNCERTAIN", "Raid-Helper repeated a nonempty event-list page. Do not treat an incomplete lookup as proof of absence.");
-    if (found.size > 1) return [...found.values()];
+    if (found.size > 1 || page === expectedPages) return [...found.values()];
   }
   fail("EVENT_PAGINATION_LIMIT", "The narrow occurrence lookup exceeded its safety bound.");
 }

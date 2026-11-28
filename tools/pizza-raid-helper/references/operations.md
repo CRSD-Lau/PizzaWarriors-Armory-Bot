@@ -76,6 +76,8 @@ The machine-specific one-off activation helper and historical test/repair script
 
 ## Status and partial recovery
 
+Occurrence discovery lists events starting at or after the target, then compares each start time and Discord forum. Raid-Helper applies its end-time filter to the event's end. An upper bound near the target start would exclude a four-hour raid from duplicate checks.
+
 Read `<statePath>.scheduler-status.json`, `<statePath>.scheduler.log`, task history, and the canonical journal. Keep these private. Failures do not send automatic guild or Slack pings.
 
 - Create intent/uncertain result: reconcile the exact occurrence with the provider before another POST. Never clear intent to force a retry.

@@ -138,7 +138,7 @@ function mock(config, options = {}) {
   const fetchImpl = async (url, request = {}) => {
     const target = String(url);
     const method = request.method || "GET";
-    calls.push({ target, method });
+    calls.push({ target, method, headers: request.headers || {} });
     if (method !== "GET") writes.push({ target, method, body: request.body ? JSON.parse(request.body) : undefined });
     if (target === "https://discord.com/api/v10/users/@me") return response({ id: ids.bot, username: "Management" });
     if (target === `https://discord.com/api/v10/guilds/${ids.guild}/roles`) return response(roles);
@@ -176,9 +176,23 @@ function mock(config, options = {}) {
     if (target === `https://raid-helper.xyz/api/v4/servers/${ids.guild}/scheduledevents`) return response({ scheduledEvents: options.nativeRecurrence ? [{ id: ids.duplicate, channelId: ids.forum, title: config.event.title }] : [] });
     if (target === `https://raid-helper.xyz/api/v4/servers/${ids.guild}/events`) {
       assert.equal(request.headers.ChannelFilter, undefined, "A parent-forum filter must not hide post-ID channel records");
-      if (request.headers.Page !== "1") return response({ postedEvents: [] });
-      const start = Number(request.headers.StartTimeFilter) + 1;
-      return response({ postedEvents: [...events.values()].filter((event) => event.startTime === start && !(options.hideNextFromList && event.id === ids.next) && !(options.hidePreviousFromList && event.id === ids.previous)) });
+      const page = Number(request.headers.Page);
+      const startFloor = Number(request.headers.StartTimeFilter);
+      const endCeiling = request.headers.EndTimeFilter === undefined ? Infinity : Number(request.headers.EndTimeFilter);
+      const matchingEvents = [...events.values()].filter((event) =>
+        event.startTime > startFloor && event.endTime <= endCeiling &&
+        !(options.hideNextFromList && event.id === ids.next) &&
+        !(options.hidePreviousFromList && event.id === ids.previous));
+      const pageSize = options.listPageSize || Math.max(1, matchingEvents.length);
+      const pages = Math.max(1, Math.ceil(matchingEvents.length / pageSize));
+      const postedEvents = page <= pages ? matchingEvents.slice((page - 1) * pageSize, page * pageSize) : [];
+      return response({
+        currentPage: options.invalidListMetadata === "page" ? page + 1 : page,
+        pages,
+        eventsTransmitted: options.invalidListMetadata === "count" ? postedEvents.length + 1 : postedEvents.length,
+        eventsOverall: events.size,
+        postedEvents,
+      });
     }
     if (target === `https://raid-helper.xyz/api/v4/servers/${ids.guild}/channels/${ids.forum}/event` && method === "POST") {
       if (options.createRejected) return response({ message: "Denied" }, 403);
@@ -529,11 +543,75 @@ test("one existing compliant signup successor is adopted without another Raid-He
     const api = mock(config, { nextExists: true });
     const result = await applyRollover(config, AT, api);
     assert.equal(result.successorOutcome, "adopted-existing");
+    const listCalls = api.calls.filter((call) => call.target === `https://raid-helper.xyz/api/v4/servers/${ids.guild}/events`);
+    assert.ok(listCalls.length > 0);
+    assert.ok(listCalls.every((call) => call.headers.EndTimeFilter === undefined), "Raid-Helper compares EndTimeFilter with event end, so exact-start discovery must not set it");
+    assert.ok(listCalls.every((call) => call.headers.Page === "1"), "valid currentPage/pages metadata should end each lookup after its first page");
     assert.deepEqual(api.writes.map((call) => call.method), ["POST", "PATCH"]);
     assert.equal(rhPosts(api).length, 0);
     assert.equal(nativePosts(api).length, 1);
   });
 });
+
+test("an exact-start rival lasting longer than four hours is discovered and blocks creation before any POST", async () => {
+  await isolated(async (config) => {
+    const api = mock(config);
+    const rival = eventFor(config, api.plan.next, ids.duplicate);
+    rival.endTime += 2 * 60 * 60;
+    rival.advancedSettings.duration = 360;
+    api.events.set(ids.duplicate, rival);
+    api.threads.set(ids.duplicate, {
+      ...structuredClone(api.threads.get(ids.previous)),
+      id: ids.duplicate,
+    });
+
+    await assert.rejects(
+      () => applyRollover(config, AT, api),
+      (error) => error.code === "EVENT_DRIFT" && error.details.eventId === ids.duplicate && error.details.mismatches.includes("endTime"),
+    );
+    assert.equal(rhPosts(api).length, 0);
+    assert.equal(nativePosts(api).length, 0);
+    assert.equal(api.writes.length, 0);
+  });
+});
+
+test("the unbounded event-end lookup ignores unrelated later starts locally", async () => {
+  await isolated(async (config) => {
+    const api = mock(config);
+    const later = eventFor(config, api.plan.next, ids.duplicate);
+    later.startTime += 60 * 60;
+    later.endTime += 60 * 60;
+    api.events.set(ids.duplicate, later);
+
+    const result = await applyRollover(config, AT, api);
+    assert.equal(result.successorOutcome, "created");
+    assert.equal(rhPosts(api).length, 1);
+    assert.equal(api.calls.some((call) => call.target === `https://discord.com/api/v10/channels/${ids.duplicate}`), false);
+    assert.equal(api.events.get(ids.duplicate).startTime, api.plan.next.start.epochSeconds + 60 * 60);
+  });
+});
+
+test("a page-two exact-time rival in live pagination metadata blocks creation", async () => {
+  await isolated(async (config) => {
+    const api = mock(config, { duplicate: true, listPageSize: 1 });
+
+    await assert.rejects(() => applyRollover(config, AT, api), { code: "DUPLICATE_OCCURRENCE" });
+    assert.equal(rhPosts(api).length, 0);
+    assert.equal(nativePosts(api).length, 0);
+    assert.ok(api.calls.some((call) =>
+      call.target === `https://raid-helper.xyz/api/v4/servers/${ids.guild}/events` && call.headers.Page === "2"));
+  });
+});
+
+for (const invalidListMetadata of ["page", "count"]) {
+  test(`malformed Raid-Helper ${invalidListMetadata} metadata cannot masquerade as an empty occurrence lookup`, async () => {
+    await isolated(async (config) => {
+      const api = mock(config, { invalidListMetadata });
+      await assert.rejects(() => applyRollover(config, AT, api), { code: "EVENT_PAGINATION_UNCERTAIN" });
+      assert.equal(api.writes.length, 0);
+    });
+  });
+}
 
 test("uncertain create response is reconciled without a second POST", async () => {
   await isolated(async (config) => {
