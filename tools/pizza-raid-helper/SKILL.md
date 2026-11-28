@@ -36,6 +36,8 @@ One scheduler owns creation. Never enable a second schedule while an existing Wi
 
 ## Commands
 
+After a failed rollover, use `recover-next --date YYYY-MM-DD` for the immediately upcoming Friday when the normal recovery window has closed. Use the same production credentials, profile and journal as the scheduled task. The [operations guide](references/operations.md) describes the required evidence for a missing prior signup.
+
 From the repository root, use `node tools/pizza-raid-helper/scripts/pizza-core-rollover.mjs plan --config tools/pizza-raid-helper/config.pizza-core.example.json` for the safe example. Real `audit`, `start-native`, and `apply` use an explicitly selected private profile and Node's `--env-file` flag. The generic `raid-helper-event.mjs` module is retained for its shared parser and older one-event workflows; it is not this series' recurring entrypoint.
 
 Run `npm run test:raid-workflow` after changes. The tests use fixtures, not the guild. A mutation/verification contract change requires an adapter-version bump and separately reconciled activation; a published source copy must never invent activation from passing tests.

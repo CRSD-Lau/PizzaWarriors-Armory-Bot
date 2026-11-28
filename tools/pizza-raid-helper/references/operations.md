@@ -76,13 +76,18 @@ The machine-specific one-off activation helper and historical test/repair script
 
 ## Status and partial recovery
 
+Occurrence discovery lists events starting at or after the target, then compares each start time and Discord forum. Raid-Helper applies its end-time filter to the event's end. An upper bound near the target start would exclude a four-hour raid from duplicate checks.
+
 Read `<statePath>.scheduler-status.json`, `<statePath>.scheduler.log`, task history, and the canonical journal. Keep these private. Failures do not send automatic guild or Slack pings.
 
 - Create intent/uncertain result: reconcile the exact occurrence with the provider before another POST. Never clear intent to force a retry.
 - Existing verified successor: retain its ID and nested native checkpoint. Retries reverify it; they do not repeat the creation ping.
 - `close-pending`: verify both saved successors before retrying only the old forum close.
 - `native-end-pending`: keep succeeded work and retry only the exact journaled prior native transition; report partial until complete.
-- Missing/changed/ambiguous identity, orphan native event, competing recurrence, changed fingerprint, or stale mutex: stop for deliberate reconciliation. No automatic deletion or replacement.
+- When last week's verified signup has disappeared, the runner checks for other signups at its exact time and requests the recorded post ID from each provider. Raid-Helper must return “unknown event” and Discord must return “Unknown Channel” for that thread. It can then verify next week's signup and voice event and record the previous forum as `confirmed-missing`. If only one provider reports absence, either lookup fails, or a different event occupies the slot, the run stops for review.
+- To recover an attempted cycle after the automatic window closes, run `pizza-core-rollover.mjs recover-next --date YYYY-MM-DD --config <private-config-path>` with the normal private environment. Supply the date of the immediately upcoming Friday raid. The command checks the actual clock, saved cycle and both providers before it can create or adopt that week's pair.
+- Orphan native events, competing recurrence, changed fingerprints and stale locks require reconciliation.
+- At Friday's calendar start, a verified signup can show both earlier reminders cleared. Creation and adoption still require both 30-minute settings, and the start check still verifies the signup role, tags, open thread, and native identity.
 - Legacy bootstrap: only the explicitly pinned existing pair gets the legacy-policy exception; identity, composition, tags, native ownership/payload, and open forum checks still apply. New occurrences do not inherit that exception.
 - Completed/canceled native events remain terminal. Missed starts do not fabricate attendance. No startup backfill beyond the current eligible window.
 

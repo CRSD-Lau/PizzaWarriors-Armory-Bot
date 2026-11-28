@@ -9,6 +9,77 @@ import { buildPlan, runCli, validateConfig } from "./pizza-core-rollover.mjs";
 
 const DEFAULT_CONFIG = resolve(dirname(fileURLToPath(import.meta.url)), "..", "config.pizza-core.local.json");
 
+const SAFE_HTTP_METHODS = new Set(["GET", "POST", "PATCH", "DELETE"]);
+const SAFE_HTTP_STATUSES = new Set([400, 401, 403, 404, 405, 408, 409, 410, 412, 415, 422, 423, 429, 500, 502, 503, 504]);
+const SAFE_ERROR_CODES = new Set([
+  "BOT_IDENTITY_CHANGED", "CHECKPOINT_CONFIG_CHANGED", "CLOSE_NOT_VERIFIED", "COMPETING_RECURRENCE",
+  "CORE_ROLE_DRIFT", "CREATE_OUTCOME_UNCERTAIN", "DUPLICATE_NATIVE_EVENT", "DUPLICATE_OCCURRENCE",
+  "EVENT_DRIFT", "EVENT_PAGINATION_LIMIT", "EVENT_PAGINATION_UNCERTAIN", "FORUM_DRIFT", "FORUM_TAG_DRIFT",
+  "JOURNAL_OCCURRENCE_CONFLICT", "MISSING_CREDENTIAL", "MISSING_THREAD_PERMISSION", "MISSING_VOICE_EVENT_PERMISSION",
+  "NATIVE_CHECKPOINT_CHANGED", "NATIVE_CHECKPOINT_INVALID", "NATIVE_CREATE_OUTCOME_UNCERTAIN", "NATIVE_EVENT_CAPACITY",
+  "NATIVE_EVENT_DRIFT", "NATIVE_EVENT_MISSING", "NATIVE_JOURNAL_CONFLICT", "NATIVE_OCCURRENCE_ID_CHANGED",
+  "NATIVE_STATUS_NOT_VERIFIED", "NETWORK_OUTCOME_UNCERTAIN", "NOT_ACTIVATED", "OCCURRENCE_ID_CHANGED",
+  "ORPHAN_NATIVE_EVENT", "OUTSIDE_NATIVE_START_WINDOW", "OUTSIDE_ROLLOVER_WINDOW", "PREDECESSOR_NOT_FOUND",
+  "PREDECESSOR_MISSING_UNVERIFIED", "PREDECESSOR_ABSENCE_CHANGED", "RECOVERY_PREDECESSOR_CHANGED",
+  "RECOVERY_CHECKPOINT_REQUIRED", "OUTSIDE_RECOVERY_WINDOW", "INVALID_RECOVERY_DATE",
+  "PROVIDER_HTTP_ERROR", "RATE_LIMIT_WAIT_EXCEEDED", "LONG_PROVIDER_COOLDOWN", "ROLE_BINDING_CHANGED", "ROLLOVER_LOCKED", "SCHEDULE_CHANGED",
+  "STATE_MISMATCH", "TIMEZONE_ALIGNMENT_CHANGED", "UNEXPECTED_NATIVE_RESPONSE", "UNEXPECTED_PROVIDER_RESPONSE",
+  "UNSIGNED_AUDIENCE_NOT_VERIFIED", "VOICE_CHANNEL_DRIFT",
+]);
+const SAFE_PHASES = new Set(["planned", "created", "verified", "complete", "create-uncertain", "close-pending", "native-end-pending"]);
+const SAFE_NATIVE_OUTCOMES = new Set(["no-managed-calendar", "confirmed-missing", "never-started", "already-completed", "canceled-preserved", "completed", "end-pending"]);
+const SAFE_PREDECESSOR_DISPOSITIONS = new Set(["confirmed-missing", "locked-and-archived"]);
+const SAFE_MISMATCHES = new Set([
+  "serverId", "channelId", "startTime", "title", "templateId", "leaderId", "roles.count", "roles.Tanks", "roles.Melee", "roles.Ranged", "roles.Healers", "advancedSettings.forum_tags",
+  "advancedSettings.allowed_roles", "advancedSettings.banned_roles", "advancedSettings.duration", "advancedSettings.limit",
+  "advancedSettings.reminder", "advancedSettings.deadline", "advancedSettings.deletion", "advancedSettings.opt_out",
+  "advancedSettings.mentions", "announcements.count", "announcements.channel", "announcements.time", "announcements.message",
+  "advancedSettings.bench_overflow", "advancedSettings.queue_bench", "advancedSettings.lock_at_limit", "advancedSettings.delete_thread", "advancedSettings.disable_archiving", "advancedSettings.vacuum", "advancedSettings.create_discordevent",
+  "description", "endTime", "eventId", "discord.threadIdentity", "discord.starterAuthor", "discord.appliedTags",
+  "discord.successorNotOpen", "discord.coreRolePing", "guild_id", "creator_id", "name", "entity_type", "privacy_level",
+  "channel_id", "scheduled_start_time", "scheduled_end_time", "entity_metadata", "recurrence_rule", "status", "id",
+]);
+const SAFE_ENDPOINTS = [
+  [/^\/api\/v10\/users\/@me$/, "/api/v10/users/@me"],
+  [/^\/api\/v10\/guilds\/[^/]+\/roles$/, "/api/v10/guilds/:id/roles"],
+  [/^\/api\/v10\/guilds\/[^/]+\/members\/[^/]+$/, "/api/v10/guilds/:id/members/:id"],
+  [/^\/api\/v10\/guilds\/[^/]+\/scheduled-events\/[^/]+$/, "/api/v10/guilds/:id/scheduled-events/:id"],
+  [/^\/api\/v10\/guilds\/[^/]+\/scheduled-events$/, "/api/v10/guilds/:id/scheduled-events"],
+  [/^\/api\/v10\/channels\/[^/]+\/messages\/[^/]+$/, "/api/v10/channels/:id/messages/:id"],
+  [/^\/api\/v10\/channels\/[^/]+$/, "/api/v10/channels/:id"],
+  [/^\/api\/v4\/events\/[^/]+$/, "/api/v4/events/:id"],
+  [/^\/api\/v4\/servers\/[^/]+\/events$/, "/api/v4/servers/:id/events"],
+  [/^\/api\/v4\/servers\/[^/]+\/scheduledevents$/, "/api/v4/servers/:id/scheduledevents"],
+  [/^\/api\/v4\/servers\/[^/]+\/channels\/[^/]+\/event$/, "/api/v4/servers/:id/channels/:id/event"],
+];
+
+function safeEndpoint(value) {
+  if (typeof value !== "string") return undefined;
+  let pathname;
+  try { pathname = new URL(value, "https://redacted.invalid").pathname; } catch { return undefined; }
+  return SAFE_ENDPOINTS.find(([pattern]) => pattern.test(pathname))?.[1];
+}
+
+export function scheduledErrorDiagnostic(error) {
+  const details = error?.details && typeof error.details === "object" ? error.details : {};
+  const diagnostic = {};
+  if (SAFE_ERROR_CODES.has(error?.code)) diagnostic.code = error.code;
+  if (SAFE_HTTP_METHODS.has(details.method)) diagnostic.method = details.method;
+  if (SAFE_HTTP_STATUSES.has(details.status)) diagnostic.status = details.status;
+  const endpoint = safeEndpoint(details.endpoint);
+  if (endpoint) diagnostic.endpoint = endpoint;
+  if (SAFE_PHASES.has(details.phase)) diagnostic.phase = details.phase;
+  const previousNativeOutcome = details.previousNativeCalendar?.outcome;
+  if (SAFE_NATIVE_OUTCOMES.has(previousNativeOutcome)) diagnostic.previousNativeOutcome = previousNativeOutcome;
+  const mismatches = Array.isArray(details.mismatches) ? [...new Set(details.mismatches.filter((item) => SAFE_MISMATCHES.has(item)))].slice(0, 12) : [];
+  if (mismatches.length) diagnostic.mismatches = mismatches;
+  return diagnostic;
+}
+
+function safeNativeOutcome(value) {
+  return SAFE_NATIVE_OUTCOMES.has(value) ? value : undefined;
+}
+
 export function selectPhase(config, at) {
   const plan = buildPlan(config, at);
   const late = Date.parse(at) / 1000 - plan.previous.start.epochSeconds;
@@ -49,13 +120,15 @@ export async function dispatch(config, configPath, { clock = () => new Date().to
         outcome: result.outcome, command: phase.command, date: phase.date, attempts: attempt,
         previousEventId: result.previous?.eventId, nextEventId: result.next?.eventId,
         nativeEventId: result.nativeCalendar?.eventId ?? result.next?.nativeCalendar?.eventId,
-        journalPhase: result.verification?.journal };
+        journalPhase: result.verification?.journal,
+        ...(SAFE_PREDECESSOR_DISPOSITIONS.has(result.previous?.disposition) ? { previousDisposition: result.previous.disposition } : {}) };
     } catch (error) {
       if (!retryable(error) || attempt === 3) return { ok: false, outcome: "failed-needs-review", command: phase.command, date: phase.date,
         attempts: attempt, code: /^[A-Z0-9_]+$/.test(error.code ?? "") ? error.code : "UNEXPECTED_ERROR",
-        previousNativeOutcome: error.details?.previousNativeCalendar?.outcome };
+        previousNativeOutcome: safeNativeOutcome(error.details?.previousNativeCalendar?.outcome), diagnostic: scheduledErrorDiagnostic(error) };
       const waitMs = Math.max(attempt * 30_000, Number(error.details?.retryAfterSeconds ?? 0) * 1000 + 1000);
-      if (!Number.isFinite(waitMs) || waitMs > 60_000) return { ok: false, outcome: "cooldown-needs-review", code: "LONG_PROVIDER_COOLDOWN", attempts: attempt };
+      if (!Number.isFinite(waitMs) || waitMs > 60_000) return { ok: false, outcome: "cooldown-needs-review", attempts: attempt,
+        code: "LONG_PROVIDER_COOLDOWN", diagnostic: { code: "LONG_PROVIDER_COOLDOWN" } };
       await sleep(waitMs);
     }
   }
