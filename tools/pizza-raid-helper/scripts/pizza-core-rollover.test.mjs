@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import test from "node:test";
 
-import { applyRollover, audit, buildNativePayload, buildPayload, buildPlan, configHash, effectivePermissions, eventMismatches, guildPermissions, nativeEventMismatches, providerRequest, runCli, startNative, validateAudienceAudit, validateConfig } from "./pizza-core-rollover.mjs";
+import { applyRollover, audit, buildNativePayload, buildPayload, buildPlan, configHash, effectivePermissions, eventMismatches, guildPermissions, nativeEventMismatches, providerRequest, recoverNext, runCli, startNative, validateAudienceAudit, validateConfig } from "./pizza-core-rollover.mjs";
 
 const AT = "2026-09-05T06:00:00Z";
 
@@ -119,6 +119,7 @@ function mock(config, options = {}) {
   let closeError = options.closeError;
   let nativeCreateError = options.nativeCreateError;
   let nativeStatusError = options.nativeStatusError;
+  let previousDisappeared = false;
   const roles = [
     { id: ids.guild, name: "@everyone", permissions: String((1n << 10n) | (1n << 16n) | (1n << 20n)) },
     { id: ids.core, name: "Pizza Core", permissions: "0" },
@@ -191,14 +192,26 @@ function mock(config, options = {}) {
       return response({ event: { id: ids.next } });
     }
     const rh = target.match(/raid-helper\.xyz\/api\/v4\/events\/(\d+)$/);
-    if (rh) return events.has(rh[1]) ? response(events.get(rh[1])) : response({ message: "Not found" }, 404);
+    if (rh) {
+      if (rh[1] === ids.previous && options.previousRhDenied) return response({ message: "Forbidden" }, 403);
+      if (rh[1] === ids.previous && (options.previousRhMissing || previousDisappeared)) return response(options.previousRhMissingBody || { reason: "unknown event", status: "failed" }, 404);
+      return events.has(rh[1]) ? response(events.get(rh[1])) : response({ message: "Not found" }, 404);
+    }
     const starter = target.match(/discord\.com\/api\/v10\/channels\/(\d+)\/messages\/\d+$/);
     if (starter) return response({ id: starter[1], author: { id: options.wrongStarter ? ids.duplicate : ids.raidHelper }, mention_everyone: options.everyonePing === true, mention_roles: options.missingCorePing ? [] : options.extraRolePing ? [ids.core, ids.duplicate] : [ids.core] });
     const channel = target.match(/discord\.com\/api\/v10\/channels\/(\d+)$/);
     if (channel) {
+      if (channel[1] === ids.previous && options.previousDiscordDenied) return response({ message: "Missing Access", code: 50001 }, 403);
+      if (channel[1] === ids.previous && (options.previousDiscordMissing || previousDisappeared)) return response(options.previousDiscordMissingBody || { message: "Unknown Channel", code: 10003 }, 404);
       const value = threads.get(channel[1]);
       if (!value) return response({ message: "Not found" }, 404);
       if (method === "PATCH") {
+        if (channel[1] === ids.previous && options.disappearPreviousOnClosePatch) {
+          previousDisappeared = true;
+          events.delete(ids.previous);
+          threads.delete(ids.previous);
+          return response({ message: "Unknown Channel", code: 10003 }, 404);
+        }
         if (closeError) return response({ message: "Missing Permissions" }, closeError);
         value.thread_metadata = { archived: true, locked: true };
         if (options.uncertainClose) throw new TypeError("Lost close response");
@@ -1204,6 +1217,27 @@ test("start-only path is activation-gated and rejects early or late clocks befor
   });
 });
 
+test("start-only accepts cleared reminders on a verified pair while creation and other policy checks stay strict", async () => {
+  await isolated(async (config) => {
+    const api = mock(config);
+    await applyRollover(config, AT, api);
+    const signup = api.events.get(ids.next);
+    const writes = api.writes.length;
+    signup.advancedSettings.reminder = "false";
+    await assert.rejects(() => startNative(config, NEXT_START, api), { code: "EVENT_DRIFT" });
+    signup.announcements = [];
+    const strict = eventMismatches(signup, config, buildPlan(config, AT).next);
+    assert.deepEqual(strict.sort(), ["advancedSettings.reminder", "announcements.count"]);
+    signup.advancedSettings.allowed_roles = "none";
+    await assert.rejects(() => startNative(config, NEXT_START, api), { code: "EVENT_DRIFT" });
+    assert.equal(api.writes.length, writes);
+    signup.advancedSettings.allowed_roles = config.coreRole.name;
+    assert.equal((await startNative(config, NEXT_START, api)).outcome, "native-started");
+    assert.equal(api.writes.length, writes + 1);
+    assert.deepEqual(api.writes.at(-1).body, { status: 2 });
+  });
+});
+
 test("start-only phase activates one recorded voice event and repeats as a no-op without a ping", async () => {
   await isolated(async (config) => {
     const api = mock(config);
@@ -1426,5 +1460,177 @@ test("Manage Events can start the already-owned native card without granting cre
     api.roles.find((role) => role.id === ids.botRole).permissions = String((1n << 34n) | (1n << 33n));
     assert.equal((await startNative(config, NEXT_START, api)).outcome, "native-started");
     assert.equal(nativePosts(api).length, 1);
+  });
+});
+
+const RECOVERY_DATE = "2026-09-11";
+const RECOVERY_NOW = "2026-09-05T20:00:00Z";
+
+async function seedMissedRecovery(config, api, { withVerifiedAncestor = true } = {}) {
+  api.nativeEvents.set(ids.nativePrevious, nativeFor(config, api.plan.previous, ids.previous, ids.nativePrevious, 3));
+  const cycles = {
+    "2026-09-04": {
+      phase: "planned",
+      configHash: configHash(config),
+      previousDate: "2026-09-04",
+      previousEventId: ids.previous,
+      nextDate: RECOVERY_DATE,
+    },
+  };
+  if (withVerifiedAncestor) {
+    cycles["2026-08-28"] = {
+      phase: "complete",
+      configHash: configHash(config),
+      previousDate: "2026-08-28",
+      nextDate: "2026-09-04",
+      nextEventId: ids.previous,
+      nativeCalendar: {
+        phase: "verified",
+        occurrenceKey: api.plan.previous.key,
+        raidHelperEventId: ids.previous,
+        eventId: ids.nativePrevious,
+      },
+    };
+  }
+  await writeFile(config.statePath, JSON.stringify({ version: 1, seriesId: config.seriesId, cycles }));
+}
+
+function recoveryMock(config, options = {}) {
+  return mock(config, {
+    at: RECOVERY_NOW,
+    hidePreviousFromList: true,
+    previousRhMissing: true,
+    previousDiscordMissing: true,
+    ...options,
+  });
+}
+
+test("ordinary Saturday rollover accepts the verified pair's dual provider deletion and creates exactly one successor pair", async () => {
+  await isolated(async (config) => {
+    const api = mock(config, { hidePreviousFromList: true, previousRhMissing: true, previousDiscordMissing: true });
+    await seedMissedRecovery(config, api);
+
+    const result = await applyRollover(config, AT, api);
+    assert.equal(result.previous.disposition, "confirmed-missing");
+    assert.equal(result.next.eventId, ids.next);
+    assert.equal(result.next.nativeCalendar.eventId, ids.nativeNext);
+    assert.equal(rhPosts(api).length, 1);
+    assert.equal(nativePosts(api).length, 1);
+    assert.equal(api.writes.some((call) => call.method === "PATCH" && call.target.endsWith(`/channels/${ids.previous}`)), false);
+  });
+});
+
+test("a rival exact-time predecessor blocks creation even when the recorded predecessor is permanently missing", async () => {
+  await isolated(async (config) => {
+    const api = mock(config, { hidePreviousFromList: true, previousRhMissing: true, previousDiscordMissing: true });
+    await seedMissedRecovery(config, api);
+    api.events.set(ids.duplicate, eventFor(config, api.plan.previous, ids.duplicate));
+    api.threads.set(ids.duplicate, {
+      ...structuredClone(api.threads.get(ids.previous)),
+      id: ids.duplicate,
+    });
+
+    await assert.rejects(() => applyRollover(config, AT, api), { code: "OCCURRENCE_ID_CHANGED" });
+    assert.equal(api.writes.length, 0);
+  });
+});
+
+test("a verified predecessor disappearing during close is reconciled without patching any other thread", async () => {
+  await isolated(async (config) => {
+    const api = mock(config, { disappearPreviousOnClosePatch: true });
+    await seedMissedRecovery(config, api);
+
+    const result = await applyRollover(config, AT, api);
+    assert.equal(result.previous.disposition, "confirmed-missing");
+    assert.equal(rhPosts(api).length, 1);
+    assert.equal(nativePosts(api).length, 1);
+    const threadPatches = api.writes.filter((call) => call.method === "PATCH" && call.target.includes("/channels/"));
+    assert.deepEqual(threadPatches.map((call) => call.target), [`https://discord.com/api/v10/channels/${ids.previous}`]);
+  });
+});
+
+test("manual recovery confirms a recorded predecessor missing from both providers, creates one successor pair, and never patches the missing thread", async () => {
+  await isolated(async (config) => {
+    const api = recoveryMock(config);
+    await seedMissedRecovery(config, api);
+
+    const first = await recoverNext(config, RECOVERY_DATE, { ...api, now: () => Date.parse(RECOVERY_NOW) });
+    assert.equal(first.previous.disposition, "confirmed-missing");
+    assert.equal(first.next.eventId, ids.next);
+    assert.equal(first.next.nativeCalendar.eventId, ids.nativeNext);
+    assert.equal(rhPosts(api).length, 1);
+    assert.equal(nativePosts(api).length, 1);
+    assert.equal(api.writes.some((call) => call.method === "PATCH" && call.target.endsWith(`/channels/${ids.previous}`)), false);
+
+    const checkpoint = JSON.parse(await readFile(config.statePath, "utf8")).cycles["2026-09-04"];
+    assert.equal(checkpoint.previousForum.disposition, "confirmed-missing");
+    assert.equal(checkpoint.phase, "complete");
+
+    const writeCount = api.writes.length;
+    const repeated = await recoverNext(config, RECOVERY_DATE, { ...api, now: () => Date.parse(RECOVERY_NOW) });
+    assert.equal(repeated.outcome, "verified-noop");
+    assert.equal(api.writes.length, writeCount);
+  });
+});
+
+test("manual recovery does not treat one missing provider, access denial, or an ambiguous 404 as permanent deletion", async () => {
+  const cases = [
+    { label: "only Raid-Helper is missing", options: { previousDiscordMissing: false } },
+    { label: "only Discord is missing", options: { previousRhMissing: false } },
+    { label: "Raid-Helper denies access", options: { previousRhMissing: false, previousRhDenied: true } },
+    { label: "Discord denies access", options: { previousDiscordMissing: false, previousDiscordDenied: true } },
+    { label: "Raid-Helper returns a noncanonical 404", options: { previousRhMissingBody: { message: "Not found" } } },
+    { label: "Discord returns a noncanonical 404", options: { previousDiscordMissingBody: { message: "Not found", code: 0 } } },
+  ];
+  for (const { label, options } of cases) {
+    await isolated(async (config) => {
+      const api = recoveryMock(config, options);
+      await seedMissedRecovery(config, api);
+      await assert.rejects(
+        () => recoverNext(config, RECOVERY_DATE, { ...api, now: () => Date.parse(RECOVERY_NOW) }),
+        (error) => error.code === "PROVIDER_HTTP_ERROR",
+        label,
+      );
+      assert.equal(rhPosts(api).length, 0, label);
+      assert.equal(nativePosts(api).length, 0, label);
+      assert.equal(api.writes.length, 0, label);
+    });
+  }
+});
+
+test("dual permanent-missing responses cannot authorize recovery without the earlier verified pair", async () => {
+  await isolated(async (config) => {
+    const api = recoveryMock(config);
+    await seedMissedRecovery(config, api, { withVerifiedAncestor: false });
+    await assert.rejects(
+      () => recoverNext(config, RECOVERY_DATE, { ...api, now: () => Date.parse(RECOVERY_NOW) }),
+      { code: "PREDECESSOR_MISSING_UNVERIFIED" },
+    );
+    assert.equal(api.writes.length, 0);
+  });
+});
+
+test("recover-next accepts only the real-clock upcoming successor date and never accepts --at", async () => {
+  await isolated(async (config, directory) => {
+    const path = join(directory, "config.json");
+    await writeFile(path, JSON.stringify(config));
+    const noNetwork = { fetchImpl: async () => { throw new Error("No network expected"); }, now: () => Date.parse(RECOVERY_NOW) };
+
+    await assert.rejects(() => runCli(["recover-next", "--config", path, "--date", RECOVERY_DATE, "--at", AT], noNetwork), { code: "SIMULATED_APPLY_FORBIDDEN" });
+    for (const date of ["not-a-date", "2026-09-10"]) {
+      await assert.rejects(() => recoverNext(config, date, noNetwork), { code: "INVALID_RECOVERY_DATE" });
+    }
+    for (const date of ["2026-09-04", "2026-09-18"]) {
+      await assert.rejects(() => recoverNext(config, date, noNetwork), { code: "OUTSIDE_RECOVERY_WINDOW" });
+    }
+    await assert.rejects(
+      () => recoverNext(config, RECOVERY_DATE, { ...noNetwork, now: () => Date.parse("2026-09-12T03:00:00Z") }),
+      { code: "OUTSIDE_RECOVERY_WINDOW" },
+    );
+    await assert.rejects(
+      () => runCli(["recover-next", "--config", path, "--date", RECOVERY_DATE], noNetwork),
+      { code: "OUTSIDE_RECOVERY_WINDOW" },
+      "the CLI must ignore an injected simulated clock and use Date.now",
+    );
   });
 });

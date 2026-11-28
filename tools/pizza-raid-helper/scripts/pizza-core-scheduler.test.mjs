@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
-import { dispatch, retryable, selectPhase, schedulerCli, remindersConfigured } from "./pizza-core-scheduler.mjs";
+import { dispatch, retryable, selectPhase, schedulerCli, remindersConfigured, scheduledErrorDiagnostic } from "./pizza-core-scheduler.mjs";
 import { providerRequest } from "./pizza-core-rollover.mjs";
 
 for (const [unsigned, attendee, expected] of [[true, true, true], [true, false, false], [false, true, false]]) {
@@ -56,6 +56,56 @@ test("uncertain create and permanent drift never retry", async () => {
     assert.equal(result.ok, false);
     assert.equal(retryable(error), false);
   }
+});
+test("scheduler retains the allowlisted predecessor disposition without changing runner success", async () => {
+  const result = await dispatch(raw, "profile.json", {
+    clock: () => "2026-09-05T06:00:00Z",
+    invoke: async () => ({ ok: true, outcome: "rolled-over", previous: { disposition: "confirmed-missing" } }),
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.outcome, "rolled-over");
+  assert.equal(result.previousDisposition, "confirmed-missing");
+});
+test("scheduled error diagnostic keeps only allowlisted normalized details", () => {
+  const diagnostic = scheduledErrorDiagnostic({
+    code: "PROVIDER_HTTP_ERROR",
+    message: "token=not-safe",
+    details: {
+      method: "GET", status: 503,
+      endpoint: "/api/v10/guilds/100000000000000001/scheduled-events/100000000000000002?token=not-safe",
+      phase: "close-pending", mismatches: ["title", "discord.coreRolePing", "payload=not-safe"],
+      previousNativeCalendar: { outcome: "completed", message: "not-safe" }, payload: { secret: "not-safe" },
+    },
+  });
+  assert.deepEqual(diagnostic, {
+    code: "PROVIDER_HTTP_ERROR", method: "GET", status: 503,
+    endpoint: "/api/v10/guilds/:id/scheduled-events/:id", phase: "close-pending",
+    previousNativeOutcome: "completed", mismatches: ["title", "discord.coreRolePing"],
+  });
+});
+test("scheduled error diagnostic rejects unknown values instead of persisting them", () => {
+  assert.deepEqual(scheduledErrorDiagnostic({
+    code: "PROVIDER_SECRET", details: { method: "TRACE", status: 418, endpoint: "/private/token-value", phase: "raw-message", mismatches: ["unknown"] },
+  }), {});
+});
+test("failed scheduled run persists the redacted diagnostic instead of raw error data", async () => {
+  const result = await dispatch(raw, "profile.json", {
+    clock: () => "2026-09-05T06:00:00Z",
+    invoke: async () => {
+      throw { code: "PROVIDER_HTTP_ERROR", message: "api key=not-safe", details: {
+        method: "POST", status: 429, endpoint: "/api/v4/servers/sensitive/channels/private/event?apiKey=not-safe",
+        previousNativeCalendar: { outcome: "already-completed", message: "not-safe" }, body: { token: "not-safe" }, retryAfterSeconds: 70,
+      } };
+    },
+  });
+  assert.deepEqual(result.diagnostic, {
+    code: "PROVIDER_HTTP_ERROR", method: "POST", status: 429,
+    endpoint: "/api/v4/servers/:id/channels/:id/event",
+    previousNativeOutcome: "already-completed",
+  });
+  assert.equal(result.code, "PROVIDER_HTTP_ERROR");
+  assert.equal(result.previousNativeOutcome, "already-completed");
+  assert.equal(JSON.stringify(result).includes("not-safe"), false);
 });
 
 for (const method of ["GET", "POST", "PATCH"]) {
