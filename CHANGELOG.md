@@ -9,6 +9,11 @@ All notable changes to PizzaWarriors Armory Bot are documented here.
 
 ## [Unreleased]
 
+### Security
+
+- Update the resolved `ws` runtime dependency to address the automatic pong memory-exhaustion advisory.
+- Refresh Node.js type definitions within the supported Node 24 line.
+
 ### Fixed
 
 - Full voice channels now receive an immediate private explanation instead of a generic connection timeout; existing sessions and bots allowed to bypass the channel limit keep working.
