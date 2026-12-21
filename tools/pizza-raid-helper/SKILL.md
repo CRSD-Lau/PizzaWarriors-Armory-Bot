@@ -14,6 +14,8 @@ Default to an offline `plan`. Read [operations and recovery](references/operatio
 
 ## Required behavior
 
+- One combined event: **Pizza Core — RS25HC → ICC25**. Ruby Sanctum 25-player Heroic comes first, followed by Icecrown Citadel 25-player, using one signup roster and one calendar event. Keep the stable series ID when changing the display title. `event.agenda` supplies the native calendar's raid-plan paragraph; include the same plan in the Raid-Helper description.
+- Configure any Friday exceptions in `skippedDates`. Retain past exceptions so recovery can match the previous signup across gaps.
 - Friday 22:00 `America/New_York`, 240 minutes. Compute local calendar dates rather than adding 168 elapsed hours. Native voice destination: the configured **Raid Chat (Open Mic)**.
 - Raid-Helper creates each forum signup. The Armory bot creates/manages the native voice event and locks/archives the finished post. Do not provision channels during rollover or create a substitute post directly through Discord.
 - Composition: 2 tanks, 8 melee, 10 ranged, 5 healers. Pizza Core members sign up normally; others are benched. This does not enroll the role automatically or copy the prior roster.
@@ -34,6 +36,8 @@ Default to an offline `plan`. Read [operations and recovery](references/operatio
 One scheduler owns creation. Never enable a second schedule while an existing Windows or Codex owner remains active. Publication is not deployment: inspect the installed task action before deleting or moving runtime files. Keep the installed runtime, credentials, private profile, canonical journal, and audit evidence even when deleting backup copies.
 
 ## Commands
+
+After a failed rollover, use `recover-next --date YYYY-MM-DD` for the immediately upcoming Friday when the normal recovery window has closed. Use the same production credentials, profile and journal as the scheduled task. The [operations guide](references/operations.md) describes the required evidence for a missing prior signup.
 
 From the repository root, use `node tools/pizza-raid-helper/scripts/pizza-core-rollover.mjs plan --config tools/pizza-raid-helper/config.pizza-core.example.json` for the safe example. Real `audit`, `start-native`, and `apply` use an explicitly selected private profile and Node's `--env-file` flag. The generic `raid-helper-event.mjs` module is retained for its shared parser and older one-event workflows; it is not this series' recurring entrypoint.
 

@@ -3,7 +3,8 @@ import { JsonStore } from "./json-store.js";
 
 const LINKS_FILE = join(process.cwd(), "data", "raider-links.json");
 const RECENT_EVENTS_FILE = join(process.cwd(), "data", "recent-ready-events.json");
-const CORE_EVENT_KEY = "pizzacoreicc25";
+const LEGACY_CORE_TITLE = "pizzacoreicc25";
+const COMBINED_CORE_TITLES = new Set(["pizzacorers25normalicc25", "pizzacorers25hcicc25"]);
 
 export type RaiderLink = { name: string; realm: string };
 export type RecentReadyEvent = { eventId: string; title: string; usedAt: number };
@@ -42,7 +43,8 @@ function parseEvents(value: unknown): RecentEventStore {
 }
 
 export function isPizzaCoreEventTitle(title: string): boolean {
-  return title.toLowerCase().replace(/[^a-z0-9]+/g, "").includes(CORE_EVENT_KEY);
+  const normalized = title.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  return COMBINED_CORE_TITLES.has(normalized) || normalized.includes(LEGACY_CORE_TITLE);
 }
 
 export class RaiderLinks {

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Author and last modified by: Neil Mitchell.
 
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
@@ -9,7 +10,7 @@ import { SkillError, resolveLocalDateTime } from "./raid-helper-event.mjs";
 
 const RH = "https://raid-helper.xyz/api/v4";
 const DISCORD = "https://discord.com/api/v10";
-const ADAPTER_VERSION = "pizza-core-rollover/10";
+const ADAPTER_VERSION = "pizza-core-rollover/14";
 const DEFAULT_CONFIG = resolve(dirname(fileURLToPath(import.meta.url)), "..", "config.pizza-core.local.json");
 const ID = /^\d{16,22}$/;
 const ENV = /^[A-Z_][A-Z0-9_]*$/;
@@ -50,6 +51,35 @@ function canonical(value) {
   return value;
 }
 
+function skippedDates(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) fail("INVALID_CONFIG", "skippedDates must be an array of Friday dates.");
+  const dates = value.map((date, index) => {
+    if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date)
+      || new Date(`${date}T12:00:00Z`).getUTCDay() !== 5
+      || new Date(`${date}T12:00:00Z`).toISOString().slice(0, 10) !== date) {
+      fail("INVALID_CONFIG", `skippedDates[${index}] must be a Friday YYYY-MM-DD date.`);
+    }
+    return date;
+  });
+  if (new Set(dates).size !== dates.length) fail("INVALID_CONFIG", "skippedDates must not repeat a date.");
+  return dates.sort();
+}
+
+const isSkipped = (config, date) => config.skippedDates.includes(date);
+
+function previousScheduledDate(config, date) {
+  let candidate = addDays(date, -7);
+  while (isSkipped(config, candidate)) candidate = addDays(candidate, -7);
+  return candidate;
+}
+
+function nextScheduledDate(config, date) {
+  let candidate = addDays(date, 7);
+  while (isSkipped(config, candidate)) candidate = addDays(candidate, 7);
+  return candidate;
+}
+
 export function validateConfig(raw) {
   if (!raw || raw.version !== 1) fail("INVALID_CONFIG", "Pizza Core rollover configuration version must be 1.");
   const config = {
@@ -67,6 +97,7 @@ export function validateConfig(raw) {
       leaderId: snowflake(raw.event?.leaderId, "event.leaderId"),
       leaderDisplayName: string(raw.event?.leaderDisplayName, "event.leaderDisplayName"),
       description: typeof raw.event?.description === "string" ? raw.event.description : "",
+      agenda: raw.event?.agenda === undefined ? "" : typeof raw.event.agenda === "string" ? raw.event.agenda : fail("INVALID_CONFIG", "event.agenda must be a string."),
       timeZone: string(raw.event?.timeZone, "event.timeZone"),
       weekday: raw.event?.weekday,
       time: string(raw.event?.time, "event.time"),
@@ -89,6 +120,7 @@ export function validateConfig(raw) {
       time: string(raw.rollover?.time, "rollover.time"),
       maxLateMinutes: raw.rollover?.maxLateMinutes,
     },
+    skippedDates: skippedDates(raw.skippedDates),
     credentials: {
       raidHelperApiKeyEnv: envName(raw.credentials?.raidHelperApiKeyEnv, "credentials.raidHelperApiKeyEnv"),
       discordTokenEnv: envName(raw.credentials?.discordTokenEnv, "credentials.discordTokenEnv"),
@@ -129,6 +161,7 @@ export function validateConfig(raw) {
   }
   resolveLocalDateTime({ date: config.bootstrap.date, time: config.event.time, timeZone: config.event.timeZone });
   if (new Date(`${config.bootstrap.date}T00:00:00Z`).getUTCDay() !== 5) fail("INVALID_CONFIG", "bootstrap.date must be a Friday.");
+  if (isSkipped(config, config.bootstrap.date)) fail("INVALID_CONFIG", "The recorded bootstrap raid cannot be skipped.");
   return config;
 }
 
@@ -235,6 +268,7 @@ async function readAudienceAudit(config, at, injectedProof) {
 function calendarPayload(config, target, postReference) {
   const description = [
     `Raid leader: ${config.event.leaderDisplayName}\nRaid signup / live roster: ${forumPostUrl(config, postReference)}`,
+    ...(config.event.agenda ? [config.event.agenda] : []),
     CALENDAR_NOTICE,
     target.date === config.bootstrap.date && config.bootstrap.legacyPolicy === true
       ? "Roster: 2 tanks, 8 melee, 10 ranged, 5 healers. Use the linked Raid-Helper post for this raid's signups and availability."
@@ -266,17 +300,19 @@ export function buildPlan(configInput, at = new Date().toISOString(), { preview 
   let date = localDate(now, config.event.timeZone);
   const weekday = new Date(`${date}T12:00:00Z`).getUTCDay();
   date = addDays(date, -((weekday - config.event.weekday + 7) % 7));
-  let previous = occurrence(config, date);
-  if (previous.start.epochSeconds * 1000 > now) previous = occurrence(config, addDays(date, -7));
+  const currentDate = date;
+  let previous = occurrence(config, isSkipped(config, date) ? previousScheduledDate(config, date) : date);
+  if (previous.start.epochSeconds * 1000 > now) previous = occurrence(config, previousScheduledDate(config, previous.date));
   const latest = previous;
   const isDue = now >= latest.end.epochSeconds * 1000 && now <= (latest.end.epochSeconds + config.rollover.maxLateMinutes * 60) * 1000;
-  if (preview && !isDue && now > latest.end.epochSeconds * 1000) previous = occurrence(config, addDays(latest.date, 7));
-  const next = occurrence(config, addDays(previous.date, 7));
+  if (preview && !isDue && now > latest.end.epochSeconds * 1000) previous = occurrence(config, nextScheduledDate(config, latest.date));
+  const next = occurrence(config, nextScheduledDate(config, previous.date));
   return {
     operation: "pizza-core-rollover",
     configHash: configHash(config),
     evaluatedAt: new Date(now).toISOString(),
     due: isDue && previous.date === latest.date,
+    skippedOccurrence: isSkipped(config, currentDate) ? { date: currentDate, reason: "configured-skip" } : undefined,
     previewOnly: preview,
     order: ["verify-raid-helper-successor", "verify-native-calendar-successor", "lock-and-archive-predecessor"],
     previous: { ...previous, ...(previous.date === config.bootstrap.date ? { eventId: config.bootstrap.eventId, legacyPolicy: config.bootstrap.legacyPolicy } : {}) },
@@ -357,10 +393,11 @@ async function waitForRate(rate, now, sleep) {
   await sleep(wait);
 }
 
-export async function providerRequest(url, { method = "GET", headers = {}, body, fetchImpl = fetch, now = Date.now, sleep = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms)) } = {}) {
+export async function providerRequest(url, { method = "GET", headers = {}, body, fetchImpl = fetch, now = Date.now, sleep = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms)), beforeFetch } = {}) {
   const rate = rateContext(url, fetchImpl);
   for (let retry = 0; ; retry++) {
     await waitForRate(rate, now, sleep);
+    beforeFetch?.();
     let response;
     try {
       response = await fetchImpl(url, { method, headers: { Accept: "application/json", "User-Agent": "PizzaCoreRollover/1.0", ...headers, ...(body ? { "Content-Type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(15_000), redirect: "error" });
@@ -385,6 +422,8 @@ export async function providerRequest(url, { method = "GET", headers = {}, body,
       const error = new SkillError("PROVIDER_HTTP_ERROR", `${new URL(url).hostname} returned HTTP ${response.status}: ${redact(reason).slice(0, 200)}`, { method, status: response.status, endpoint: new URL(url).pathname, ...(response.status === 429 && retryAfter !== null ? { retryAfterSeconds: retryAfter } : {}) }, response.status >= 500 || response.status === 429 ? 3 : 2);
       error.status = response.status;
       error.uncertain = response.status >= 500;
+      error.providerCode = payload?.code;
+      error.providerReason = redact(reason).slice(0, 200);
       throw error;
     }
     return payload;
@@ -401,6 +440,9 @@ const eventChannel = (event) => String(event?.channelId ?? event?.channel_id ?? 
 const list = (value) => Array.isArray(value) ? value.map(String) : typeof value === "string" ? value.split(",").map((item) => item.trim()).filter(Boolean) : [];
 const bool = (value) => value === true || value === "true" || value === 1 || value === "1";
 const sameSet = (left, right) => left.length === right.length && new Set(left).size === left.length && new Set(right).size === right.length && left.every((item) => right.includes(item));
+
+const unknownDiscordResource = (error, code) => error?.status === 404 && error.providerCode === code;
+const unknownRaidHelperEvent = (error) => error?.status === 404 && error.providerReason?.toLowerCase() === "unknown event";
 
 function guildPermissionBits(guildId, roles, member) {
   const memberRoles = new Set(member.roles || []);
@@ -460,6 +502,10 @@ async function context(config, token, fetchImpl, existingNativeContext) {
   return { ...base, forum, coreRole, permissions: effectivePermissions(config.guildId, roles, member, forum) };
 }
 
+function requireForumPermissions(live) {
+  if (!live.permissions.view || !live.permissions.history || !live.permissions.manageThreads) fail("MISSING_THREAD_PERMISSION", "The management bot needs View Channel, Read Message History, and Manage Threads on raid-signups before signup creation or forum closure.", { permissions: live.permissions });
+}
+
 function requireVoicePermissions(live, { creation = true } = {}) {
   const canManage = live.voicePermissions.createEvents || (!creation && live.voicePermissions.manageEvents);
   if (!live.voicePermissions.view || !live.voicePermissions.connect || !canManage) fail("MISSING_VOICE_EVENT_PERMISSION", `The management bot needs View Channel, Connect, and ${creation ? "Create Events" : "Create Events or Manage Events"} on Raid Chat (Open Mic).`, { permissions: live.voicePermissions });
@@ -471,27 +517,39 @@ function arrayFrom(payload, names) {
   fail("UNEXPECTED_PROVIDER_RESPONSE", "Raid-Helper returned an unrecognized event-list shape.");
 }
 
-async function candidates(config, target, apiKey, token, fetchImpl) {
+async function candidates(config, target, apiKey, token, fetchImpl, predecessorId) {
   const found = new Map();
   const seenRows = new Set();
+  let expectedPages;
   for (let page = 1; page <= 10; page++) {
-    // Forum events report their thread ID as channelId. A parent-forum
-    // ChannelFilter could hide them, so filter by exact time and verify parent
-    // ownership through Discord before adopting any candidate.
-    const payload = await request(`${RH}/servers/${config.guildId}/events`, { headers: { Authorization: apiKey, Page: String(page), IncludeSignUps: "false", StartTimeFilter: String(target.start.epochSeconds - 1), EndTimeFilter: String(target.start.epochSeconds + 1) }, fetchImpl });
+    // EndTimeFilter limits the event's end, so it can hide exact-start rivals
+    // of any duration. Check the start locally and resolve the forum in Discord
+    // because Raid-Helper reports forum events by thread ID.
+    const payload = await request(`${RH}/servers/${config.guildId}/events`, { headers: { Authorization: apiKey, Page: String(page), IncludeSignUps: "false", StartTimeFilter: String(target.start.epochSeconds - 1) }, fetchImpl });
     const rows = arrayFrom(payload, ["postedEvents", "events"]);
+    const { currentPage, pages, eventsTransmitted } = payload;
+    const invalidPage = (currentPage !== undefined || pages !== undefined) &&
+      (currentPage !== page || !Number.isSafeInteger(pages) || pages < page || (!rows.length && page < pages));
+    if (invalidPage || (page > 1 && pages !== expectedPages) || (eventsTransmitted !== undefined && eventsTransmitted !== rows.length)) {
+      fail("EVENT_PAGINATION_UNCERTAIN", "Raid-Helper returned inconsistent event-list pagination. Do not treat an incomplete lookup as proof of absence.");
+    }
+    expectedPages = pages;
     if (!rows.length) return [...found.values()];
     let freshRows = 0;
     for (const row of rows) {
       const id = eventId(row);
       if (!ID.test(id)) fail("MISSING_EVENT_ID", "Raid-Helper listed an event without a valid ID.");
+      const start = eventStart(row);
+      if (!Number.isSafeInteger(start) || start <= 0) fail("UNEXPECTED_PROVIDER_RESPONSE", "Raid-Helper listed an event without a valid start time.");
       if (!seenRows.has(id)) { seenRows.add(id); freshRows++; }
-      if (eventStart(row) !== target.start.epochSeconds) continue;
+      if (start !== target.start.epochSeconds) continue;
       if (found.has(id)) continue;
       let thread;
       try { thread = await discordGet(`/channels/${id}`, token, fetchImpl); } catch (error) {
+        // The exact predecessor is checked against both detail APIs after the list scan.
+        if (id === predecessorId && unknownDiscordResource(error, 10003)) continue;
         // A normal text-channel event's message ID is not a channel ID.
-        if (error.status === 404 && eventChannel(row) !== id && row.channelType !== "post") continue;
+        if (unknownDiscordResource(error, 10003) && eventChannel(row) && eventChannel(row) !== id && eventChannel(row) !== config.forum.id && row.channelType !== "post") continue;
         throw error;
       }
       // Retain the completed, explicitly recorded canary as history without
@@ -499,7 +557,7 @@ async function candidates(config, target, apiKey, token, fetchImpl) {
       // renamed, foreign-owned, or unrecorded post remains a conflict.
       const retiredCanary = id === config.activation.rolePolicyCanaryEventId
         && id === config.activation.lifecycleCanaryThreadId
-        && row.title === `TEST ONLY - ${config.event.title}`
+        && row.title === (config.activation.canaryTitle ?? `TEST ONLY - ${config.event.title}`)
         && thread.owner_id === config.raidHelperBotUserId
         && thread.name === row.title
         && thread.thread_metadata?.archived === true
@@ -507,7 +565,7 @@ async function candidates(config, target, apiKey, token, fetchImpl) {
       if (thread.parent_id === config.forum.id && !retiredCanary) found.set(id, row);
     }
     if (page > 1 && !freshRows) fail("EVENT_PAGINATION_UNCERTAIN", "Raid-Helper repeated a nonempty event-list page. Do not treat an incomplete lookup as proof of absence.");
-    if (found.size > 1) return [...found.values()];
+    if (found.size > 1 || page === expectedPages) return [...found.values()];
   }
   fail("EVENT_PAGINATION_LIMIT", "The narrow occurrence lookup exceeded its safety bound.");
 }
@@ -519,7 +577,7 @@ async function assertNoNativeRecurrence(config, apiKey, fetchImpl) {
   if (conflicting.length) fail("COMPETING_RECURRENCE", "A Raid-Helper scheduled event also owns this Pizza Core series. Do not run two creators.", { eventIds: conflicting.map(eventId) });
 }
 
-export function eventMismatches(event, configInput, target, { policy = true } = {}) {
+export function eventMismatches(event, configInput, target, { policy = true, allowClearedReminders = false } = {}) {
   const config = validateConfig(configInput);
   const mismatch = [];
   if (String(event.serverId) !== config.guildId) mismatch.push("serverId");
@@ -549,9 +607,13 @@ export function eventMismatches(event, configInput, target, { policy = true } = 
       if (![true, false, "true", "false", 1, 0, "1", "0"].includes(advanced[key]) || bool(advanced[key]) !== expected[key]) mismatch.push(`advancedSettings.${key}`);
     }
     for (const key of ["duration", "limit"]) if (Number(advanced[key]) !== expected[key]) mismatch.push(`advancedSettings.${key}`);
-    if (![REMINDER_MINUTES, String(REMINDER_MINUTES)].includes(advanced.reminder)) mismatch.push("advancedSettings.reminder");
-    if (!Array.isArray(event.announcements) || event.announcements.length !== 1) mismatch.push("announcements.count");
-    else {
+    // At raid start Raid-Helper can return this exact cleared pair for the two
+    // earlier reminders. Creation and adoption always verify the original values.
+    const remindersCleared = allowClearedReminders && [false, "false"].includes(advanced.reminder)
+      && Array.isArray(event.announcements) && event.announcements.length === 0;
+    if (!remindersCleared && ![REMINDER_MINUTES, String(REMINDER_MINUTES)].includes(advanced.reminder)) mismatch.push("advancedSettings.reminder");
+    if (!Array.isArray(event.announcements) || (event.announcements.length !== 1 && !remindersCleared)) mismatch.push("announcements.count");
+    else if (!remindersCleared) {
       const announcement = event.announcements[0];
       if (announcement?.channel !== "unsignedping") mismatch.push("announcements.channel");
       if (announcement?.time !== REMINDER_MINUTES && announcement?.time !== String(REMINDER_MINUTES)) mismatch.push("announcements.time");
@@ -582,9 +644,9 @@ function discordMismatches(config, id, thread, starter, { openThread = false, po
   return mismatch;
 }
 
-async function verify(config, target, id, token, fetchImpl, { policy = true, openThread = false } = {}) {
+async function verify(config, target, id, token, fetchImpl, { policy = true, openThread = false, allowClearedReminders = false } = {}) {
   const event = await rhEvent(id, fetchImpl);
-  const mismatch = eventMismatches(event, config, target, { policy });
+  const mismatch = eventMismatches(event, config, target, { policy, allowClearedReminders });
   if (eventId(event) !== id) mismatch.push("eventId");
   const [thread, starter] = await Promise.all([
     discordGet(`/channels/${id}`, token, fetchImpl),
@@ -663,6 +725,7 @@ async function uniqueNative(config, target, postId, token, fetchImpl, expectedId
 async function verifyNative(config, target, postId, id, token, fetchImpl, options = {}) {
   let event;
   try { event = await discordGet(`/guilds/${config.guildId}/scheduled-events/${id}`, token, fetchImpl); } catch (error) {
+    if (options.allowMissing && unknownDiscordResource(error, 10070)) return null;
     if (error.status === 404) fail("NATIVE_EVENT_MISSING", "The known native calendar event is missing or inaccessible. It will not be recreated automatically.", { eventId: id, occurrence: target.key }, 3);
     throw error;
   }
@@ -698,7 +761,7 @@ async function nativePreflight(config, target, postId, token, fetchImpl, checkpo
   return id;
 }
 
-async function ensureNativeCalendar(config, plan, postId, token, fetchImpl, sleep, checkpoint, state) {
+async function ensureNativeCalendar(config, plan, postId, token, fetchImpl, sleep, checkpoint, state, guardWindow) {
   const payload = buildNativePayload(config, plan.next.date, postId);
   const payloadHash = createHash("sha256").update(JSON.stringify(canonical(payload))).digest("hex");
   const native = checkpoint.nativeCalendar ||= { phase: "planned", occurrenceKey: plan.next.key, raidHelperEventId: postId, payloadHash };
@@ -712,7 +775,7 @@ async function ensureNativeCalendar(config, plan, postId, token, fetchImpl, slee
     let created;
     let uncertain = false;
     try {
-      created = await request(`${DISCORD}/guilds/${config.guildId}/scheduled-events`, { method: "POST", headers: { Authorization: `Bot ${token}`, "X-Audit-Log-Reason": encodeURIComponent(`Pizza Core calendar ${plan.next.date}; Raid-Helper ${postId}`) }, body: payload, fetchImpl });
+      created = await request(`${DISCORD}/guilds/${config.guildId}/scheduled-events`, { method: "POST", headers: { Authorization: `Bot ${token}`, "X-Audit-Log-Reason": encodeURIComponent(`Pizza Core calendar ${plan.next.date}; Raid-Helper ${postId}`) }, body: payload, fetchImpl, beforeFetch: guardWindow });
     } catch (error) {
       if (!error.uncertain) { native.phase = "create-rejected"; await saveState(config, state); throw error; }
       uncertain = true;
@@ -751,12 +814,16 @@ function recordedPair(config, state, target, postId) {
   return { cycle, postId: cycle.nextEventId, native: cycle.nativeCalendar };
 }
 
-async function transitionNative(config, target, pair, status, token, fetchImpl) {
+async function transitionNative(config, target, pair, status, token, fetchImpl, guardWindow) {
   let patchError;
   try {
-    await request(`${DISCORD}/guilds/${config.guildId}/scheduled-events/${pair.native.eventId}`, { method: "PATCH", headers: { Authorization: `Bot ${token}`, "X-Audit-Log-Reason": encodeURIComponent(`Pizza Core ${target.date}; native ${status === 2 ? "start" : "end"}`) }, body: { status }, fetchImpl });
-  } catch (error) { patchError = error; }
-  const actual = await verifyNative(config, target, pair.postId, pair.native.eventId, token, fetchImpl, { allowedStatuses: [1, 2, 3, 4] });
+    await request(`${DISCORD}/guilds/${config.guildId}/scheduled-events/${pair.native.eventId}`, { method: "PATCH", headers: { Authorization: `Bot ${token}`, "X-Audit-Log-Reason": encodeURIComponent(`Pizza Core ${target.date}; native ${status === 2 ? "start" : "end"}`) }, body: { status }, fetchImpl, beforeFetch: guardWindow });
+  } catch (error) {
+    if (error.code === "OUTSIDE_RECOVERY_WINDOW") throw error;
+    patchError = error;
+  }
+  const actual = await verifyNative(config, target, pair.postId, pair.native.eventId, token, fetchImpl, { allowedStatuses: [1, 2, 3, 4], allowMissing: status === 3 });
+  if (!actual) return null;
   if (actual.event.status !== status && ![3, 4].includes(actual.event.status)) {
     if (patchError) throw patchError;
     fail("NATIVE_STATUS_NOT_VERIFIED", "The requested native lifecycle transition was not confirmed. Inspect and retry this recorded event only.", { eventId: pair.native.eventId, expectedStatus: status, actualStatus: actual.event.status }, 3);
@@ -764,17 +831,20 @@ async function transitionNative(config, target, pair, status, token, fetchImpl) 
   return actual;
 }
 
-async function endPredecessorCalendar(config, plan, previousId, state, token, fetchImpl) {
+async function endPredecessorCalendar(config, plan, previousId, state, token, fetchImpl, guardWindow) {
   const pair = recordedPair(config, state, plan.previous, previousId);
   if (!pair) return { outcome: "no-managed-calendar", status: null };
   await uniqueNative(config, plan.previous, previousId, token, fetchImpl, pair.native.eventId, { capacity: false });
-  let actual = await verifyNative(config, plan.previous, previousId, pair.native.eventId, token, fetchImpl, { allowedStatuses: [1, 2, 3, 4] });
+  const missing = { eventId: pair.native.eventId, outcome: "confirmed-missing", status: null };
+  let actual = await verifyNative(config, plan.previous, previousId, pair.native.eventId, token, fetchImpl, { allowedStatuses: [1, 2, 3, 4], allowMissing: true });
+  if (!actual) return missing;
   let outcome = { 1: "never-started", 3: "already-completed", 4: "canceled-preserved" }[actual.event.status];
   if (actual.event.status === 2) {
     pair.native.lifecycle ||= {};
     pair.native.lifecycle.endIntentAt = new Date().toISOString();
     await saveState(config, state);
-    actual = await transitionNative(config, plan.previous, pair, 3, token, fetchImpl);
+    actual = await transitionNative(config, plan.previous, pair, 3, token, fetchImpl, guardWindow);
+    if (!actual) return missing;
     outcome = actual.event.status === 3 ? "completed" : "canceled-preserved";
     pair.native.lifecycle[actual.event.status === 3 ? "endVerifiedAt" : "terminalObservedAt"] = new Date().toISOString();
     await saveState(config, state);
@@ -787,6 +857,7 @@ export async function startNative(configInput, at, { fetchImpl = fetch } = {}) {
   const now = Date.parse(at);
   if (!Number.isFinite(now) || !/(Z|[+-]\d\d:\d\d)$/.test(at)) fail("INVALID_TIME", "The calendar start clock must include an explicit offset.");
   const date = localDate(now, config.event.timeZone);
+  if (isSkipped(config, date)) return { ok: true, outcome: "scheduled-skip", date, reason: "configured-skip" };
   const target = occurrence(config, date);
   const lateSeconds = now / 1000 - target.start.epochSeconds;
   if (new Date(`${date}T12:00:00Z`).getUTCDay() !== 5 || lateSeconds < 0 || lateSeconds > config.nativeCalendar.startGraceMinutes * 60) fail("OUTSIDE_NATIVE_START_WINDOW", "Native start is allowed only at Friday 22:00 Eastern or within its 30-minute recovery window.");
@@ -804,7 +875,10 @@ export async function startNative(configInput, at, { fetchImpl = fetch } = {}) {
     // subsequent week's signup must still satisfy the full current policy.
     const legacyBootstrap = config.bootstrap.legacyPolicy === true
       && target.date === config.bootstrap.date && pair.postId === config.bootstrap.eventId;
-    await verify(config, target, pair.postId, token, fetchImpl, { openThread: true, policy: !legacyBootstrap });
+    await verify(config, target, pair.postId, token, fetchImpl, {
+      openThread: true, policy: !legacyBootstrap,
+      allowClearedReminders: pair.native.phase === "verified" && Number.isFinite(Date.parse(pair.native.verifiedAt)),
+    });
     await uniqueNative(config, target, pair.postId, token, fetchImpl, pair.native.eventId, { capacity: false });
     let actual = await verifyNative(config, target, pair.postId, pair.native.eventId, token, fetchImpl, { allowedStatuses: [1, 2, 3, 4] });
     if (actual.event.status !== 1) return { ok: true, outcome: actual.event.status === 2 ? "verified-noop" : "terminal-preserved", requiresAttention: actual.event.status !== 2, nativeCalendar: { eventId: pair.native.eventId, status: actual.event.status, url: actual.url }, date };
@@ -857,8 +931,8 @@ async function withLock(config, callback) {
   }
 }
 
-async function uniqueCandidate(config, target, apiKey, token, fetchImpl, expectedId) {
-  const matches = await candidates(config, target, apiKey, token, fetchImpl);
+async function uniqueCandidate(config, target, apiKey, token, fetchImpl, expectedId, { predecessor = false } = {}) {
+  const matches = await candidates(config, target, apiKey, token, fetchImpl, predecessor ? expectedId : undefined);
   if (matches.length > 1) fail("DUPLICATE_OCCURRENCE", "Multiple events occupy the exact forum/start instant. No event will be created or closed.", { eventIds: matches.map(eventId), occurrence: target.key }, 3);
   const id = matches.length ? eventId(matches[0]) : undefined;
   if (expectedId && id && id !== expectedId) fail("OCCURRENCE_ID_CHANGED", "The journaled occurrence ID conflicts with Raid-Helper's event list.", { expectedId, actualId: id }, 3);
@@ -870,7 +944,48 @@ function knownPredecessor(plan, state) {
   const priorIds = [...new Set(Object.values(state.cycles).filter((cycle) => cycle.nextDate === plan.previous.date && cycle.nextEventId).map((cycle) => cycle.nextEventId))];
   const allIds = [...new Set([checkpoint?.previousEventId, plan.previous.eventId, ...priorIds].filter(Boolean))];
   if (allIds.length > 1) fail("JOURNAL_OCCURRENCE_CONFLICT", "The journal contains conflicting IDs for the predecessor occurrence.", { eventIds: allIds });
+  if (allIds[0] && !ID.test(allIds[0])) fail("JOURNAL_OCCURRENCE_CONFLICT", "The recorded predecessor ID is invalid.");
   return allIds[0];
+}
+
+function verifiedPredecessorPair(config, target, state, id) {
+  const priorDate = previousScheduledDate(config, target.date);
+  const prior = state.cycles[priorDate];
+  if (prior?.previousDate !== priorDate || prior.nextDate !== target.date ||
+      !["successor-verified", "close-pending", "native-end-pending", "complete"].includes(prior.phase) ||
+      prior.nativeCalendar?.phase !== "verified" || !ID.test(prior.nativeCalendar.eventId || "")) return false;
+  return recordedPair(config, state, target, id)?.cycle === prior;
+}
+
+async function readPredecessor(config, target, id, token, fetchImpl, { allowMissing }) {
+  const [event, thread] = await Promise.allSettled([rhEvent(id, fetchImpl), discordGet(`/channels/${id}`, token, fetchImpl)]);
+  const raidHelperMissing = event.status === "rejected" && unknownRaidHelperEvent(event.reason);
+  const threadMissing = thread.status === "rejected" && unknownDiscordResource(thread.reason, 10003);
+  if (raidHelperMissing && threadMissing) {
+    if (!allowMissing) fail("PREDECESSOR_MISSING_UNVERIFIED", "The prior signup and thread are missing, but no verified pair and exact occurrence lookup can attest their identity.", { eventId: id, occurrence: target.key }, 3);
+    return { disposition: "confirmed-missing", eventId: id, evidence: { raidHelper: "unknown-event", discord: "unknown-channel" } };
+  }
+  if (thread.status === "rejected" && !threadMissing) throw thread.reason;
+  if (event.status === "rejected") throw event.reason;
+  if (thread.status === "rejected") throw thread.reason;
+  const starter = await discordGet(`/channels/${id}/messages/${id}`, token, fetchImpl);
+  return { event: event.value, thread: thread.value, starter, url: forumPostUrl(config, id) };
+}
+
+function predecessorMismatches(config, target, id, previous) {
+  const mismatch = [...eventMismatches(previous.event, config, target, { policy: false }), ...discordMismatches(config, id, previous.thread, previous.starter)];
+  if (eventId(previous.event) !== id) mismatch.push("eventId");
+  return mismatch;
+}
+
+async function verifyPredecessor(config, plan, state, apiKey, token, fetchImpl, knownId) {
+  const id = await uniqueCandidate(config, plan.previous, apiKey, token, fetchImpl, knownId, { predecessor: true });
+  if (!id) fail("PREDECESSOR_NOT_FOUND", "No exact just-finished Pizza Core signup occurrence was found. No post will be created or closed.", { occurrence: plan.previous.key });
+  const previous = await readPredecessor(config, plan.previous, id, token, fetchImpl, { allowMissing: verifiedPredecessorPair(config, plan.previous, state, id) });
+  if (previous.disposition) return previous;
+  const mismatches = predecessorMismatches(config, plan.previous, id, previous);
+  if (mismatches.length) fail("EVENT_DRIFT", "The exact occurrence exists but does not match the expected contract. No duplicate or silent repair will be made.", { eventId: id, mismatches }, 3);
+  return { ...previous, eventId: id };
 }
 
 async function createSuccessor(config, plan, apiKey, token, fetchImpl, sleep, checkpoint) {
@@ -880,18 +995,120 @@ async function createSuccessor(config, plan, apiKey, token, fetchImpl, sleep, ch
   return null;
 }
 
-export async function applyRollover(configInput, at, { fetchImpl = fetch, sleep = (ms) => new Promise((done) => setTimeout(done, ms)), audienceAudit } = {}) {
+async function closePredecessor(config, plan, state, apiKey, token, fetchImpl, checkpoint, nextId, guardWindow) {
+  const previousId = checkpoint.previousEventId;
+  const check = () => verifyPredecessor(config, plan, state, apiKey, token, fetchImpl, previousId);
+  const previous = await check();
+  if (previous.disposition === "confirmed-missing") return { forum: previous, alreadySettled: true };
+  if (checkpoint.previousForum?.disposition === "confirmed-missing") fail("PREDECESSOR_ABSENCE_CHANGED", "The predecessor reappeared after both providers reported it missing. Inspect the exact occurrence before taking further action.", { eventId: previousId }, 3);
+  const alreadyClosed = previous.thread.thread_metadata?.archived === true && previous.thread.thread_metadata?.locked === true;
+  if (!alreadyClosed) {
+    checkpoint.phase = "close-pending";
+    await saveState(config, state);
+    try {
+      await request(`${DISCORD}/channels/${previousId}`, { method: "PATCH", headers: { Authorization: `Bot ${token}`, "X-Audit-Log-Reason": encodeURIComponent(`Pizza Core rollover ${plan.previous.date}; successor ${nextId} verified`) }, body: { archived: true, locked: true }, fetchImpl, beforeFetch: guardWindow });
+    } catch (error) {
+      if (unknownDiscordResource(error, 10003)) {
+        const observed = await check();
+        if (observed.disposition === "confirmed-missing") return { forum: observed, alreadySettled: false };
+      }
+      if (!error.uncertain) {
+        error.details = { ...error.details, phase: "close-pending", previousId, nextId };
+        throw error;
+      }
+    }
+    let closed;
+    try { closed = await discordGet(`/channels/${previousId}`, token, fetchImpl); } catch (error) {
+      if (!unknownDiscordResource(error, 10003)) throw error;
+      const observed = await check();
+      if (observed.disposition === "confirmed-missing") return { forum: observed, alreadySettled: false };
+      throw error;
+    }
+    if (closed.thread_metadata?.archived !== true || closed.thread_metadata?.locked !== true) fail("CLOSE_NOT_VERIFIED", "The successor is available, but the predecessor lock/archive was not verified. Retry only after inspecting this partial cycle.", { previousId, nextId }, 3);
+  }
+  return { forum: { eventId: previousId, disposition: "locked-and-archived", archived: true, locked: true, url: previous.url }, alreadySettled: alreadyClosed };
+}
+
+function rolloverResult(config, plan, checkpoint, forum, successor, nativeSuccessor, alreadySettled) {
+  const previousCalendar = checkpoint.previousCalendar;
+  const nativeEndPending = previousCalendar.outcome === "end-pending";
+  const warnings = [];
+  if (["never-started", "canceled-preserved"].includes(previousCalendar.outcome)) warnings.push(`Previous native calendar: ${previousCalendar.outcome}; it was preserved, not restarted or recreated.`);
+  if (nativeEndPending) warnings.push("The successor pair and prior forum disposition are verified, but the prior native end still needs recovery.");
+  const noChange = alreadySettled && successor.outcome === "adopted-existing" && nativeSuccessor.outcome === "adopted-existing" && previousCalendar.outcome !== "completed";
+  return { ok: !nativeEndPending, outcome: nativeEndPending ? "rolled-over-native-end-pending" : noChange ? "verified-noop" : "rolled-over", successorOutcome: successor.outcome, nativeSuccessorOutcome: nativeSuccessor.outcome, previous: { ...forum, date: plan.previous.date, nativeCalendar: previousCalendar }, next: { eventId: successor.id, date: plan.next.date, start: plan.next.start, end: plan.next.end, url: successor.verified.url, nativeCalendar: { eventId: nativeSuccessor.id, url: nativeSuccessor.verified.url, voiceChannel: config.nativeCalendar.voiceChannel } }, verification: { raidHelper: "passed", discord: "passed", nativeCalendar: "passed", journal: checkpoint.phase }, warnings };
+}
+
+async function verifyCompletedRecovery(config, plan, state, apiKey, token, fetchImpl, checkpoint) {
+  if (!ID.test(checkpoint.nextEventId || "") || !ID.test(checkpoint.nativeCalendar?.eventId || "") ||
+      checkpoint.nativeCalendar.phase !== "verified" || checkpoint.nativeCalendar.occurrenceKey !== plan.next.key ||
+      checkpoint.nativeCalendar.raidHelperEventId !== checkpoint.nextEventId ||
+      !checkpoint.previousCalendar || checkpoint.previousCalendar.outcome === "end-pending" || !checkpoint.previousForum?.disposition) {
+    fail("RECOVERY_CHECKPOINT_REQUIRED", "The completed recovery lacks the verified predecessor disposition or successor pair.");
+  }
+  const successor = { id: checkpoint.nextEventId, outcome: "adopted-existing" };
+  const nativeSuccessor = { id: checkpoint.nativeCalendar.eventId, outcome: "adopted-existing" };
+  await uniqueCandidate(config, plan.next, apiKey, token, fetchImpl, successor.id);
+  successor.verified = await verify(config, plan.next, successor.id, token, fetchImpl, { openThread: true });
+  await uniqueNative(config, plan.next, successor.id, token, fetchImpl, nativeSuccessor.id);
+  nativeSuccessor.verified = await verifyNative(config, plan.next, successor.id, nativeSuccessor.id, token, fetchImpl);
+  const previous = await verifyPredecessor(config, plan, state, apiKey, token, fetchImpl, knownPredecessor(plan, state));
+  const stillSettled = previous.disposition === checkpoint.previousForum.disposition ||
+    (checkpoint.previousForum.disposition === "locked-and-archived" && previous.thread?.thread_metadata?.archived === true && previous.thread.thread_metadata?.locked === true);
+  if (!stillSettled) fail("RECOVERY_PREDECESSOR_CHANGED", "The predecessor disposition changed after successful recovery. Inspect the cycle without rerunning mutations.", { eventId: checkpoint.previousEventId }, 3);
+  return { ...rolloverResult(config, plan, checkpoint, checkpoint.previousForum, successor, nativeSuccessor, true), outcome: "verified-noop" };
+}
+
+export async function applyRollover(configInput, at, dependencies = {}) {
   const config = validateConfig(configInput);
   const plan = buildPlan(config, at);
+  if (plan.skippedOccurrence) return { ok: true, outcome: "scheduled-skip", date: plan.skippedOccurrence.date, reason: plan.skippedOccurrence.reason };
   if (!plan.due) fail("OUTSIDE_ROLLOVER_WINDOW", "This run is not at the end of the Friday raid or within its bounded recovery window. Use a read-only plan; do not backfill past raids.", { evaluatedAt: plan.evaluatedAt, expectedEnd: plan.previous.end.utc });
+  return runRollover(config, plan, dependencies);
+}
+
+export async function recoverNext(configInput, date, { now = Date.now, ...dependencies } = {}) {
+  const dateClock = new Date(`${date}T12:00:00Z`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "") || dateClock.getUTCDay() !== 5 || dateClock.toISOString().slice(0, 10) !== date) {
+    fail("INVALID_RECOVERY_DATE", "Use --date YYYY-MM-DD for the immediately upcoming Friday occurrence.");
+  }
+  const plan = buildPlan(configInput, new Date(now()).toISOString());
+  const config = validateConfig(configInput);
+  if (isSkipped(config, date)) fail("SKIPPED_RECOVERY_DATE", "A configured skipped Friday cannot be recovered or backfilled.", { requestedDate: date });
+  const guardWindow = () => {
+    const time = now();
+    if (date !== plan.next.date || time <= (plan.previous.end.epochSeconds + plan.schedule.maxLateMinutes * 60) * 1000 || time >= plan.next.start.epochSeconds * 1000) {
+      fail("OUTSIDE_RECOVERY_WINDOW", "Explicit recovery is allowed after the normal rollover window and before the immediately upcoming Friday raid starts.", { requestedDate: date, nextDate: plan.next.date }, 3);
+    }
+  };
+  guardWindow();
+  return runRollover(config, plan, dependencies, { date, guardWindow });
+}
+
+async function runRollover(config, plan, { fetchImpl = fetch, sleep = (ms) => new Promise((done) => setTimeout(done, ms)), audienceAudit }, recovery) {
+  const guardWindow = recovery?.guardWindow || (() => {});
   const blockers = activationBlockers(config);
   if (blockers.length) fail("NOT_ACTIVATED", "Production rollover is paused until its live activation checks pass.", { blockers });
   const apiKey = secret(config.credentials.raidHelperApiKeyEnv, false);
   const token = secret(config.credentials.discordTokenEnv);
   return withLock(config, async () => {
+    guardWindow();
     const state = await readState(config);
-    const checkpoint = state.cycles[plan.previous.date] || { phase: "planned", configHash: plan.configHash, previousDate: plan.previous.date, nextDate: plan.next.date };
+    const existing = state.cycles[plan.previous.date];
+    if (recovery && (!existing || existing.previousDate !== plan.previous.date || existing.nextDate !== recovery.date ||
+        (!["planned", "create-intent", "create-uncertain", "create-rejected", "successor-verified", "close-pending", "native-end-pending"].includes(existing.phase) &&
+          !(existing.phase === "complete" && existing.recovery?.date === recovery.date)))) {
+      fail("RECOVERY_CHECKPOINT_REQUIRED", "Explicit recovery requires a checkpoint from a previously attempted rollover for this exact Friday.");
+    }
+    const checkpoint = existing || { phase: "planned", configHash: plan.configHash, previousDate: plan.previous.date, nextDate: plan.next.date };
     if (checkpoint.configHash !== plan.configHash) fail("CHECKPOINT_CONFIG_CHANGED", "This cycle began under a different configuration. Review the partial result before continuing.");
+    if (recovery && checkpoint.phase === "complete") {
+      if (!apiKey) secret(config.credentials.raidHelperApiKeyEnv);
+      requireForumPermissions(await context(config, token, fetchImpl));
+      await assertNoNativeRecurrence(config, apiKey, fetchImpl);
+      return verifyCompletedRecovery(config, plan, state, apiKey, token, fetchImpl, checkpoint);
+    }
+    if (recovery) checkpoint.recovery ||= { date: recovery.date, requestedAt: plan.evaluatedAt };
     const knownPreviousId = knownPredecessor(plan, state);
     const priorPair = recordedPair(config, state, plan.previous, knownPreviousId);
     if (!priorPair && !apiKey) secret(config.credentials.raidHelperApiKeyEnv);
@@ -903,34 +1120,39 @@ export async function applyRollover(configInput, at, { fetchImpl = fetch, sleep 
       // Native ending is a timed action on an already-recorded pair. RH key,
       // service availability, and forum permissions must not keep it active.
       try {
+        guardWindow();
         nativeLive = await nativeContext(config, token, fetchImpl);
         requireVoicePermissions(nativeLive, { creation: false });
-        previousCalendar = await endPredecessorCalendar(config, plan, knownPreviousId, state, token, fetchImpl);
+        previousCalendar = await endPredecessorCalendar(config, plan, knownPreviousId, state, token, fetchImpl, guardWindow);
       } catch (error) {
+        if (error.code === "OUTSIDE_RECOVERY_WINDOW") throw error;
         nativeEndError = { code: error.code || "NATIVE_END_FAILED", message: error instanceof SkillError ? error.message : "The prior native event could not be ended and verified." };
         previousCalendar = { outcome: "end-pending", error: nativeEndError };
       }
     }
     checkpoint.previousCalendar = previousCalendar;
     await saveState(config, state);
-    let previousId;
+    let previous;
     try {
       if (!apiKey) secret(config.credentials.raidHelperApiKeyEnv);
       const live = await context(config, token, fetchImpl, nativeLive);
-      if (!live.permissions.view || !live.permissions.history || !live.permissions.manageThreads) fail("MISSING_THREAD_PERMISSION", "The management bot needs View Channel, Read Message History, and Manage Threads on raid-signups before signup creation or forum closure.", { permissions: live.permissions });
+      requireForumPermissions(live);
       requireVoicePermissions(live);
       // An unavailable/wider RH dashboard audience must block creation, but
       // never strand the independently journaled native ending above.
       checkpoint.unsignedAudienceAudit = await readAudienceAudit(config, plan.evaluatedAt, audienceAudit);
       await assertNoNativeRecurrence(config, apiKey, fetchImpl);
-      previousId = await uniqueCandidate(config, plan.previous, apiKey, token, fetchImpl, knownPreviousId);
-      if (!previousId) fail("PREDECESSOR_NOT_FOUND", "No exact just-finished Pizza Core signup occurrence was found. No post will be created or closed.", { occurrence: plan.previous.key });
-      await verify(config, plan.previous, previousId, token, fetchImpl, { policy: false });
+      previous = await verifyPredecessor(config, plan, state, apiKey, token, fetchImpl, knownPreviousId);
+      if (checkpoint.previousForum?.disposition === "confirmed-missing" && !previous.disposition) fail("PREDECESSOR_ABSENCE_CHANGED", "The predecessor reappeared after both providers reported it missing. Inspect the exact occurrence before taking further action.", { eventId: previous.eventId }, 3);
     } catch (error) {
       error.details = { ...error.details, previousNativeCalendar: previousCalendar, forumUnchanged: true };
       throw error;
     }
-    checkpoint.previousEventId = previousId;
+    checkpoint.previousEventId = previous.eventId;
+    if (previous.disposition === "confirmed-missing") {
+      checkpoint.previousForum = previous;
+      await saveState(config, state);
+    }
     let successor = await createSuccessor(config, plan, apiKey, token, fetchImpl, sleep, checkpoint);
     await nativePreflight(config, plan.next, successor?.id, token, fetchImpl, checkpoint.nativeCalendar);
     if (!successor) {
@@ -940,7 +1162,7 @@ export async function applyRollover(configInput, at, { fetchImpl = fetch, sleep 
       let created;
       let uncertain = false;
       try {
-        created = await request(`${RH}/servers/${config.guildId}/channels/${config.forum.id}/event`, { method: "POST", headers: { Authorization: apiKey }, body: plan.next.payload, fetchImpl });
+        created = await request(`${RH}/servers/${config.guildId}/channels/${config.forum.id}/event`, { method: "POST", headers: { Authorization: apiKey }, body: plan.next.payload, fetchImpl, beforeFetch: guardWindow });
       } catch (error) {
         if (!error.uncertain) { checkpoint.phase = "create-rejected"; await saveState(config, state); throw error; }
         uncertain = true;
@@ -967,35 +1189,17 @@ export async function applyRollover(configInput, at, { fetchImpl = fetch, sleep 
     checkpoint.updatedAt = new Date().toISOString();
     await saveState(config, state);
     await uniqueCandidate(config, plan.next, apiKey, token, fetchImpl, successor.id);
-    const nativeSuccessor = await ensureNativeCalendar(config, plan, successor.id, token, fetchImpl, sleep, checkpoint, state);
+    const nativeSuccessor = await ensureNativeCalendar(config, plan, successor.id, token, fetchImpl, sleep, checkpoint, state, guardWindow);
     await uniqueCandidate(config, plan.next, apiKey, token, fetchImpl, successor.id);
     await verify(config, plan.next, successor.id, token, fetchImpl, { openThread: true });
     await uniqueNative(config, plan.next, successor.id, token, fetchImpl, nativeSuccessor.id);
     await verifyNative(config, plan.next, successor.id, nativeSuccessor.id, token, fetchImpl);
-    const previous = await verify(config, plan.previous, previousId, token, fetchImpl, { policy: false });
-    const alreadyClosed = previous.thread.thread_metadata?.archived === true && previous.thread.thread_metadata?.locked === true;
-    if (!alreadyClosed) {
-      checkpoint.phase = "close-pending";
-      await saveState(config, state);
-      try {
-        await request(`${DISCORD}/channels/${previousId}`, { method: "PATCH", headers: { Authorization: `Bot ${token}`, "X-Audit-Log-Reason": encodeURIComponent(`Pizza Core rollover ${plan.previous.date}; successor ${successor.id} verified`) }, body: { archived: true, locked: true }, fetchImpl });
-      } catch (error) {
-        if (!error.uncertain) {
-          error.details = { ...error.details, phase: "close-pending", previousId, nextId: successor.id };
-          throw error;
-        }
-      }
-    }
-    const closed = await discordGet(`/channels/${previousId}`, token, fetchImpl);
-    if (closed.thread_metadata?.archived !== true || closed.thread_metadata?.locked !== true) fail("CLOSE_NOT_VERIFIED", "The successor is available, but the predecessor lock/archive was not verified. Retry only after inspecting this partial cycle.", { previousId, nextId: successor.id }, 3);
+    const { forum, alreadySettled } = await closePredecessor(config, plan, state, apiKey, token, fetchImpl, checkpoint, successor.id, guardWindow);
+    checkpoint.previousForum = forum;
     checkpoint.phase = nativeEndError ? "native-end-pending" : "complete";
     checkpoint.updatedAt = new Date().toISOString();
     await saveState(config, state);
-    const warnings = [];
-    if (["never-started", "canceled-preserved"].includes(previousCalendar.outcome)) warnings.push(`Previous native calendar: ${previousCalendar.outcome}; it was preserved, not restarted or recreated.`);
-    if (nativeEndError) warnings.push("The successor pair and old forum closure are verified, but the prior native end still needs recovery.");
-    const noChange = alreadyClosed && successor.outcome === "adopted-existing" && nativeSuccessor.outcome === "adopted-existing" && previousCalendar.outcome !== "completed";
-    return { ok: !nativeEndError, outcome: nativeEndError ? "rolled-over-native-end-pending" : noChange ? "verified-noop" : "rolled-over", successorOutcome: successor.outcome, nativeSuccessorOutcome: nativeSuccessor.outcome, previous: { eventId: previousId, date: plan.previous.date, archived: true, locked: true, url: previous.url, nativeCalendar: previousCalendar }, next: { eventId: successor.id, date: plan.next.date, start: plan.next.start, end: plan.next.end, url: successor.verified.url, nativeCalendar: { eventId: nativeSuccessor.id, url: nativeSuccessor.verified.url, voiceChannel: config.nativeCalendar.voiceChannel } }, verification: { raidHelper: "passed", discord: "passed", nativeCalendar: "passed", journal: checkpoint.phase }, warnings };
+    return rolloverResult(config, plan, checkpoint, forum, successor, nativeSuccessor, alreadySettled);
   });
 }
 
@@ -1004,8 +1208,10 @@ export async function audit(configInput, at, { fetchImpl = fetch, audienceAudit 
   const token = secret(config.credentials.discordTokenEnv);
   const apiKey = secret(config.credentials.raidHelperApiKeyEnv, false);
   const live = await context(config, token, fetchImpl);
-  const plan = buildPlan(config, at, { preview: true });
   const state = await readState(config);
+  const latest = buildPlan(config, at);
+  const pending = state.cycles[latest.previous.date];
+  const plan = pending && pending.phase !== "complete" ? { ...latest, previewOnly: true } : buildPlan(config, at, { preview: true });
   const calendarEvents = await nativeEvents(config, token, fetchImpl);
   let unsignedAudience;
   try { unsignedAudience = { ...(await readAudienceAudit(config, plan.evaluatedAt, audienceAudit)), auditPath: audienceAuditPath(config) }; }
@@ -1015,19 +1221,20 @@ export async function audit(configInput, at, { fetchImpl = fetch, audienceAudit 
   if (apiKey) {
     await assertNoNativeRecurrence(config, apiKey, fetchImpl);
     nativeRecurrence = "no-competing-schedule-found";
-    currentId = await uniqueCandidate(config, plan.previous, apiKey, token, fetchImpl, currentId);
+    currentId = await uniqueCandidate(config, plan.previous, apiKey, token, fetchImpl, currentId, { predecessor: true });
   }
   let currentEvent = { date: plan.previous.date, status: "not-located", reason: apiKey ? "No exact occurrence was found." : "No journaled occurrence ID is available and the Raid-Helper API key is missing." };
   if (currentId) {
-    const current = await rhEvent(currentId, fetchImpl);
-    const [currentThread, starter] = await Promise.all([
-      discordGet(`/channels/${currentId}`, token, fetchImpl),
-      discordGet(`/channels/${currentId}/messages/${currentId}`, token, fetchImpl),
-    ]);
-    const identityMismatches = [...eventMismatches(current, config, plan.previous, { policy: false }), ...discordMismatches(config, currentId, currentThread, starter)];
-    if (eventId(current) !== currentId) identityMismatches.push("eventId");
-    const policyMismatches = eventMismatches(current, config, plan.previous);
-    currentEvent = { eventId: currentId, date: plan.previous.date, status: "located", identityMismatches, policyMismatches, mismatches: [...new Set([...identityMismatches, ...policyMismatches])], signUpCount: (current.signUps || []).length, reminder: { ...reminderPlan(plan.previous, config), configuredAttendeeReminder: current.advancedSettings?.reminder ?? null, attendeeReminderDisabled: [false, "false"].includes(current.advancedSettings?.reminder), explicitThirtyMinuteAttendee: [REMINDER_MINUTES, String(REMINDER_MINUTES)].includes(current.advancedSettings?.reminder), configuredAnnouncements: current.announcements ?? [], explicitThirtyMinuteUnsigned: current.announcements?.length === 1 && current.announcements[0]?.channel === "unsignedping" && [REMINDER_MINUTES, String(REMINDER_MINUTES)].includes(current.announcements[0]?.time), dispatchVerified: false }, discordRequiredTagsPresent: config.tags.every((tag) => (currentThread.applied_tags || []).includes(tag.id)), archived: currentThread.thread_metadata?.archived, locked: currentThread.thread_metadata?.locked };
+    const allowMissing = Boolean(apiKey && live.permissions.view && live.permissions.history && live.permissions.manageThreads && verifiedPredecessorPair(config, plan.previous, state, currentId));
+    const observed = await readPredecessor(config, plan.previous, currentId, token, fetchImpl, { allowMissing });
+    if (observed.disposition === "confirmed-missing") {
+      currentEvent = { eventId: currentId, date: plan.previous.date, status: observed.disposition, evidence: observed.evidence };
+    } else {
+      const { event: current, thread: currentThread } = observed;
+      const identityMismatches = predecessorMismatches(config, plan.previous, currentId, observed);
+      const policyMismatches = eventMismatches(current, config, plan.previous);
+      currentEvent = { eventId: currentId, date: plan.previous.date, status: "located", identityMismatches, policyMismatches, mismatches: [...new Set([...identityMismatches, ...policyMismatches])], signUpCount: (current.signUps || []).length, reminder: { ...reminderPlan(plan.previous, config), configuredAttendeeReminder: current.advancedSettings?.reminder ?? null, attendeeReminderDisabled: [false, "false"].includes(current.advancedSettings?.reminder), explicitThirtyMinuteAttendee: [REMINDER_MINUTES, String(REMINDER_MINUTES)].includes(current.advancedSettings?.reminder), configuredAnnouncements: current.announcements ?? [], explicitThirtyMinuteUnsigned: current.announcements?.length === 1 && current.announcements[0]?.channel === "unsignedping" && [REMINDER_MINUTES, String(REMINDER_MINUTES)].includes(current.announcements[0]?.time), dispatchVerified: false }, discordRequiredTagsPresent: config.tags.every((tag) => (currentThread.applied_tags || []).includes(tag.id)), archived: currentThread.thread_metadata?.archived, locked: currentThread.thread_metadata?.locked };
+    }
   }
   return {
     ok: true,
@@ -1060,14 +1267,17 @@ async function load(path) {
 
 export async function runCli(argv, dependencies = {}) {
   const command = argv[0] || "plan";
-  if (command === "help" || argv.includes("--help")) return { help: "Pizza Core: plan | audit | apply | start-native [--config PATH] [--at ISO_TIMESTAMP]\nplan is offline/read-only; audit is live/read-only. apply rolls over the pair; start-native only starts an existing recorded calendar event. Both mutations require live activation checks and must omit --at." };
-  if (!["plan", "audit", "apply", "start-native"].includes(command)) fail("UNKNOWN_COMMAND", "Use plan, audit, apply, or start-native.");
+  if (command === "help" || argv.includes("--help")) return { help: "Pizza Core: plan | audit | apply | start-native | recover-next [--config PATH]\nRead-only plan and audit accept --at ISO_TIMESTAMP. Mutations use the live clock and require activation. recover-next requires --date YYYY-MM-DD for the upcoming Friday after a missed rollover." };
+  if (!["plan", "audit", "apply", "start-native", "recover-next"].includes(command)) fail("UNKNOWN_COMMAND", "Use plan, audit, apply, start-native, or recover-next.");
   const options = {};
   for (let i = 1; i < argv.length; i += 2) {
-    if (!["--config", "--at"].includes(argv[i]) || !argv[i + 1]) fail("INVALID_ARGUMENT", `Unsupported or incomplete option: ${argv[i]}.`);
+    if (command === "recover-next" && argv[i] === "--at") fail("SIMULATED_APPLY_FORBIDDEN", "Explicit recovery always uses the real clock. Omit --at.");
+    const supported = ["--config", "--at"].includes(argv[i]) || (command === "recover-next" && argv[i] === "--date");
+    if (!supported || !argv[i + 1]) fail("INVALID_ARGUMENT", `Unsupported or incomplete option: ${argv[i]}.`);
     options[argv[i].slice(2)] = argv[i + 1];
   }
   const { config, path } = await load(options.config);
+  if (command === "recover-next") return { ...(await recoverNext(config, options.date, { ...dependencies, now: Date.now })), configPath: path };
   const at = options.at || new Date().toISOString();
   if (command === "plan") return { ok: true, outcome: "preview", mutationAuthorized: false, ...buildPlan(config, at, { preview: true }), activationBlockers: activationBlockers(config), configPath: path };
   if (command === "audit") return { ...(await audit(config, at, dependencies)), configPath: path };

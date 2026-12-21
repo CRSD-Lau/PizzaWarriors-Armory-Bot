@@ -9,6 +9,12 @@ All notable changes to PizzaWarriors Armory Bot are documented here.
 
 ## [Unreleased]
 
+### Raid workflow
+
+- Use one RS25HC and ICC25 signup and calendar event. The ready check also recognizes the earlier Normal and ICC25 titles.
+- Match the exact raid start across provider pages and recover a missing signup only after both providers confirm its absence.
+- Respect skipped Fridays across rollover, calendar start and recovery. Review the v14 profile and journal together before activation.
+
 ### Security
 
 - Update the resolved `ws` runtime dependency to address the automatic pong memory-exhaustion advisory.
