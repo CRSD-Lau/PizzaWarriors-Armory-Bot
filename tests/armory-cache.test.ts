@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { completeMetadata, decodeHtmlText, ItemMetadataCache, mergeMetadataSources, parseMetadata, type MetadataFields } from "../src/item-metadata.js";
+import { completeMetadata, decodeHtmlText, fetchMetadataFromProviders, ItemMetadataCache, mergeMetadataSources, parseMetadata, type MetadataFields } from "../src/item-metadata.js";
 import { cacheKeyForCharacter, SummaryCache } from "../src/summary-cache.js";
 
 const complete: MetadataFields = { name: "Verified Helm", itemLevel: 277, quality: "epic", equipLoc: "INVTYPE_HEAD", socketCount: 2 };
@@ -26,6 +26,39 @@ assert.deepEqual(mergeMetadataSources(
   { name: "First source", itemLevel: undefined, equipLoc: undefined, socketCount: 0 },
   { name: "Second source", itemLevel: 277, equipLoc: "INVTYPE_HEAD", quality: "epic", socketCount: 2 },
 ), { name: "First source", itemLevel: 277, equipLoc: "INVTYPE_HEAD", quality: "epic", socketCount: 0 });
+
+// Provider capabilities come from fixed catalog entries, never a URL substring.
+// These HTML strings are inert and never hit either external provider.
+const providerCalls: string[] = [];
+const providerHtml = '<title>Fixture Helm - Item - WotLK</title><b class="q4">Fixture Helm</b><span>Item Level 277</span><table><tr><th>Slot</th><td>Head</td></tr></table><span class="socket-red"></span>';
+const cavernUrl = "https://wotlk.cavernoftime.com/item=123";
+const wowheadUrl = "https://wotlk.wowhead.com/item=123";
+const primary = await fetchMetadataFromProviders(123, true, async (url) => {
+  providerCalls.push(url);
+  return providerHtml;
+});
+assert.deepEqual(providerCalls, [cavernUrl]);
+assert.equal(primary.socketCount, 1);
+assert.equal(primary.name, "Fixture Helm");
+
+providerCalls.length = 0;
+const providerFallback = await fetchMetadataFromProviders(123, true, async (url) => {
+  providerCalls.push(url);
+  if (url === cavernUrl) throw new Error("synthetic offline provider");
+  return providerHtml;
+});
+assert.deepEqual(providerCalls, [cavernUrl, wowheadUrl]);
+assert.equal(providerFallback.name, "Fixture Helm");
+assert.equal(providerFallback.socketCount, undefined, "Wowhead HTML cannot establish socket count");
+
+providerCalls.length = 0;
+const providerPartial = await fetchMetadataFromProviders(123, false, async (url) => {
+  providerCalls.push(url);
+  return url === cavernUrl ? "<title>Primary Helm - Item - WotLK</title>" : providerHtml;
+});
+assert.deepEqual(providerCalls, [cavernUrl, wowheadUrl]);
+assert.equal(providerPartial.name, "Primary Helm", "fallback must not overwrite preferred verified data");
+assert.ok(completeMetadata(providerPartial));
 
 // A fresh provider response replaces the old zero/default cache rather than being shadowed by it.
 const poisoned = new ItemMetadataCache("unused", async () => complete, {

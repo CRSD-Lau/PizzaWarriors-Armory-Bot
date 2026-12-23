@@ -3,7 +3,7 @@ import { chromium, type Browser, type Page } from "playwright";
 import { isRecoverableBrowserError, isTransientWarmaneProfileError } from "./browser-recovery.js";
 import { config } from "./config.js";
 import { auditGearPreparation, type GearPreparationAudit } from "./gear-audit.js";
-import { completeMetadata, decodeHtmlText, ItemMetadataCache, mergeMetadataSources, parseMetadata, type ItemMetadata, type MetadataFields } from "./item-metadata.js";
+import { decodeHtmlText, fetchMetadataFromProviders, ItemMetadataCache, type ItemMetadata, type MetadataFields } from "./item-metadata.js";
 import { cacheKeyForCharacter, SummaryCache } from "./summary-cache.js";
 import type { GearItem, GearScoreEquipLoc } from "./gearscore.js";
 export { cacheKeyForCharacter } from "./summary-cache.js";
@@ -158,18 +158,10 @@ export class WarmaneArmory {
   }
 
   private async fetchItemMetadata(id: number, requireSocketCount: boolean): Promise<MetadataFields> {
-    let result: MetadataFields = {};
-    for (const url of [`https://wotlk.cavernoftime.com/item=${id}`, `https://wotlk.wowhead.com/item=${id}`]) {
-      try {
-        const response = await fetch(url, { headers: { "user-agent": USER_AGENT, accept: "text/html" }, signal: AbortSignal.timeout(12_000) });
-        if (!response.ok) continue;
-        const parsed = parseMetadata(await response.text(), url.includes("cavernoftime.com"));
-        // Do not let a partial second source replace usable data from the first.
-        result = mergeMetadataSources(result, parsed);
-        if (completeMetadata(result) && (!requireSocketCount || result.socketCount !== undefined)) break;
-      } catch { /* Attempt the next metadata source. */ }
-    }
-    return result;
+    return fetchMetadataFromProviders(id, requireSocketCount, async (url) => {
+      const response = await fetch(url, { headers: { "user-agent": USER_AGENT, accept: "text/html" }, signal: AbortSignal.timeout(12_000) });
+      return response.ok ? response.text() : undefined;
+    });
   }
 
   /** Uses Warmane's existing WebGL character model; portrait failure must never block GS. */
