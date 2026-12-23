@@ -77,6 +77,31 @@ export function mergeMetadataSources(preferred: MetadataFields, fallback: Metada
   return { ...validMetadata(fallback), ...validMetadata(preferred) };
 }
 
+/**
+ * The metadata sources are a closed catalog: socket support belongs to the
+ * provider, not to a substring that could occur anywhere in a URL.
+ */
+export async function fetchMetadataFromProviders(
+  id: number,
+  requireSocketCount: boolean,
+  fetchPage: (url: string) => Promise<string | undefined>,
+): Promise<MetadataFields> {
+  const sources = [
+    { url: `https://wotlk.cavernoftime.com/item=${id}`, includeSocketCount: true },
+    { url: `https://wotlk.wowhead.com/item=${id}`, includeSocketCount: false },
+  ];
+  let result: MetadataFields = {};
+  for (const { url, includeSocketCount } of sources) {
+    try {
+      const html = await fetchPage(url);
+      if (html === undefined) continue;
+      result = mergeMetadataSources(result, parseMetadata(html, includeSocketCount));
+      if (completeMetadata(result) && (!requireSocketCount || result.socketCount !== undefined)) break;
+    } catch { /* Attempt the next metadata source. */ }
+  }
+  return result;
+}
+
 /** A disposable item cache; fallback display values are never persisted as verified item facts. */
 export class ItemMetadataCache {
   private loadPromise?: Promise<CacheFile>;
