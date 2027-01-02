@@ -62,8 +62,8 @@ const upgradeCommand = new SlashCommandBuilder()
 
 const readyCommand = new SlashCommandBuilder()
   .setName("ready")
-  .setDescription("Show GearScore and event-selected specs for Pizza Core ICC25")
-  .addStringOption((option) => option.setName("event").setDescription("Optional: paste the current Pizza Core ICC25 forum post link").setAutocomplete(true))
+  .setDescription("Show GearScore and event-selected specs for the current Pizza Core raid")
+  .addStringOption((option) => option.setName("event").setDescription("Optional: paste the current Pizza Core signup post link").setAutocomplete(true))
   .addStringOption((option) => option.setName("realm").setDescription("Default realm for unlinked characters").addChoices(
     { name: "Lordaeron", value: "Lordaeron" },
     { name: "Icecrown", value: "Icecrown" },
@@ -321,7 +321,7 @@ async function handleInteraction(interaction: Interaction): Promise<void> {
     try {
       const event = await getRaidHelperEvent(eventId);
       if (!isCurrentGuildCoreEvent(event, interaction.guildId)) {
-        await interaction.editReply("That reminder is not verified as a current Pizza Core raid in this server. Run **/ready** for the current Pizza Core ICC25 signup before sending a reminder.");
+        await interaction.editReply("Run **/ready** for the current Pizza Core signup in this server before sending a reminder.");
         return;
       }
       const roster = await currentCoreRoster(interaction.guildId);
@@ -460,11 +460,11 @@ async function handleInteraction(interaction: Interaction): Promise<void> {
     const suppliedEvent = interaction.options.getString("event")?.trim();
     const savedEvent = suppliedEvent ? undefined : await recentReadyEvents.core(interaction.guildId);
     if (!suppliedEvent && !savedEvent && !config.raidHelperChannelId) {
-      await interaction.reply({ content: "No Pizza Core ICC25 event is saved yet. Run **/ready** once with that Raid-Helper forum post link; after that, plain **/ready** will use it automatically.", flags: MessageFlags.Ephemeral });
+      await interaction.reply({ content: "To select the current Pizza Core signup, run **/ready** with its Raid-Helper forum post link in the `event` option.", flags: MessageFlags.Ephemeral });
       return;
     }
     const realm = interaction.options.getString("realm") ?? config.defaultRealm;
-    await interaction.reply({ content: suppliedEvent ? "Building Pizza Core raid-readiness card…" : "Finding the current Pizza Core ICC25 signup…", flags: MessageFlags.SuppressNotifications });
+    await interaction.reply({ content: suppliedEvent ? "Building Pizza Core raid-readiness card…" : "Finding the current Pizza Core signup…", flags: MessageFlags.SuppressNotifications });
     try {
       let event: string | RaidHelperEvent | undefined = suppliedEvent;
       let selectedTitle: string | undefined;
@@ -489,10 +489,10 @@ async function handleInteraction(interaction: Interaction): Promise<void> {
         }
         if (!event) {
           if (discoveryError instanceof RaidHelperDiscoveryError) throw discoveryError;
-          await interaction.editReply("I could not find a current **Pizza Core ICC25** signup. The older saved event was not reused. Paste the current Raid-Helper forum post link in the `event` option and try again.");
+          await interaction.editReply("I could not find the current **Pizza Core** signup. Paste its Raid-Helper forum post link in the `event` option and try **/ready** again.");
           return;
         }
-        await interaction.editReply(`Building raid-readiness card for **${selectedTitle ?? "Pizza Core ICC25"}**…`);
+        await interaction.editReply(`Building raid-readiness card for **${selectedTitle ?? "Pizza Core"}**…`);
       }
       const report = await buildReadyReport({ event, realm, guildId: interaction.guildId, armory, links: raiderLinks });
       const currentCore = isCurrentGuildCoreEvent({ title: report.eventTitle, startsAt: report.eventStartsAt, guildId: report.eventGuildId }, interaction.guildId);
@@ -631,7 +631,7 @@ async function handleInteraction(interaction: Interaction): Promise<void> {
       fallback.addFields(
           { name: "GearScore", value: `**${summary.score.toLocaleString()}** · ${tier.label}`, inline: true },
           { name: "Average iLvl", value: String(summary.averageItemLevel), inline: true },
-          { name: "Items scored", value: `${summary.scoredItemCount}/19`, inline: true },
+          { name: "Items scored", value: String(summary.scoredItemCount), inline: true },
         )
         .setFooter({ text: "Equipment from Warmane Armory · WotLK 3.3.5a GearScoreLite" })
         .setTimestamp();

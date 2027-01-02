@@ -98,7 +98,7 @@ function rows(items: GearItem[], scores: Map<number, number>, slots: readonly st
     const icon = iconUrl
       ? `<img class="item-icon" src="${escapeHtml(iconUrl)}" alt="">`
       : `<span class="item-icon missing">?</span>`;
-    const quality = qualityColors[item.quality.toLowerCase()] ?? qualityColors.epic;
+    const quality = qualityColors[item.quality.toLowerCase()] ?? qualityColors.poor;
     return `<div class="row">
       <span class="icon-frame" style="--quality:${quality}">${icon}</span>
       <span class="slot">${escapeHtml(item.slot)}</span>
@@ -221,7 +221,7 @@ export class ArmoryCardRenderer {
     </style></head><body><main class="card">
       <header class="brand"><img src="${logo}" alt="PizzaWarriors"><span>PizzaWarriors Armory</span></header>
       <div class="identity"><div><div class="name">${escapeHtml(input.name)}</div><div class="realm">${identityLine}</div></div>${portrait ? `<img class="portrait" src="${portrait}" alt="${escapeHtml(input.name)}">` : ""}</div>
-      <div class="stats"><div class="stat gear"><span class="label">GearScore</span><span class="value">${input.summary.score.toLocaleString()}</span><span class="sub">${tier.label}</span></div><div class="stat level-stat"><span class="label">Average iLvl</span><span class="value">${input.summary.averageItemLevel}</span><span class="sub">Equipped average</span></div><div class="stat"><span class="label">Items scored</span><span class="value">${input.summary.scoredItemCount}/19</span><span class="sub">GearScoreLite</span></div></div>
+      <div class="stats"><div class="stat gear"><span class="label">GearScore</span><span class="value">${input.summary.score.toLocaleString()}</span><span class="sub">${tier.label}</span></div><div class="stat level-stat"><span class="label">Average iLvl</span><span class="value">${input.summary.averageItemLevel}</span><span class="sub">Equipped average</span></div><div class="stat"><span class="label">Items scored</span><span class="value">${input.summary.scoredItemCount}</span><span class="sub">GearScoreLite</span></div></div>
       ${equipment}<div class="footer"><strong>PizzaWarriors Armory</strong> · Warmane Armory · WotLK 3.3.5a GearScoreLite</div>
     </main></body></html>`;
     return screenshotCard(browser, html, { width: 920, height: 1_400 });

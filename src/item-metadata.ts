@@ -5,16 +5,21 @@ import type { GearItem, GearScoreEquipLoc } from "./gearscore.js";
 export type MetadataFields = Partial<Pick<GearItem, "name" | "itemLevel" | "quality" | "equipLoc" | "socketCount">>;
 export type ItemMetadata = Pick<GearItem, "name" | "itemLevel" | "quality" | "equipLoc" | "socketCount"> & { fetchedAt: number };
 type CacheEntry = MetadataFields & { fetchedAt: number; complete: boolean; retryAfter?: number };
-type CacheFile = { items: Record<string, CacheEntry> };
+const CACHE_VERSION = 2;
+type CacheFile = { version: number; items: Record<string, CacheEntry> };
 const CACHE_AGE_MS = 30 * 24 * 60 * 60 * 1_000;
 const RETRY_INTERVAL_MS = 60_000;
-const qualities = new Set(["poor", "common", "uncommon", "rare", "epic", "legendary", "artifact", "heirloom"]);
-const equipLocations = new Set<string>([
-  "INVTYPE_RELIC", "INVTYPE_TRINKET", "INVTYPE_2HWEAPON", "INVTYPE_WEAPONMAINHAND", "INVTYPE_WEAPONOFFHAND",
-  "INVTYPE_RANGED", "INVTYPE_THROWN", "INVTYPE_RANGEDRIGHT", "INVTYPE_SHIELD", "INVTYPE_WEAPON", "INVTYPE_HOLDABLE",
-  "INVTYPE_HEAD", "INVTYPE_NECK", "INVTYPE_SHOULDER", "INVTYPE_CHEST", "INVTYPE_ROBE", "INVTYPE_WAIST", "INVTYPE_LEGS",
-  "INVTYPE_FEET", "INVTYPE_WRIST", "INVTYPE_HAND", "INVTYPE_FINGER", "INVTYPE_CLOAK", "INVTYPE_BODY", "INVTYPE_TABARD",
-]);
+const qualityNames = ["poor", "common", "uncommon", "rare", "epic", "legendary", "artifact", "heirloom"];
+// WotLK inventory type IDs used in Wowhead's per-item record.
+const inventoryTypes: Partial<Record<number, GearScoreEquipLoc>> = {
+  1: "INVTYPE_HEAD", 2: "INVTYPE_NECK", 3: "INVTYPE_SHOULDER", 4: "INVTYPE_BODY",
+  5: "INVTYPE_CHEST", 6: "INVTYPE_WAIST", 7: "INVTYPE_LEGS", 8: "INVTYPE_FEET",
+  9: "INVTYPE_WRIST", 10: "INVTYPE_HAND", 11: "INVTYPE_FINGER", 12: "INVTYPE_TRINKET",
+  13: "INVTYPE_WEAPON", 14: "INVTYPE_SHIELD", 15: "INVTYPE_RANGED", 16: "INVTYPE_CLOAK",
+  17: "INVTYPE_2HWEAPON", 19: "INVTYPE_TABARD", 20: "INVTYPE_ROBE", 21: "INVTYPE_WEAPONMAINHAND",
+  22: "INVTYPE_WEAPONOFFHAND", 23: "INVTYPE_HOLDABLE", 25: "INVTYPE_THROWN", 26: "INVTYPE_RANGEDRIGHT", 28: "INVTYPE_RELIC",
+};
+const equipLocations = new Set<string | undefined>(Object.values(inventoryTypes));
 
 export function decodeHtmlText(value: string): string {
   const named: Record<string, string> = { amp: "&", apos: "'", gt: ">", lt: "<", quot: '"' };
@@ -31,10 +36,13 @@ export function decodeHtmlText(value: string): string {
 export function parseMetadata(html: string, includeSocketCount: boolean): MetadataFields {
   const title = html.match(/<title>([^<]+?)\s*(?:[-–]|\|)\s*(?:Item|WoW)/i)?.[1]?.trim();
   const itemLevel = Number(html.match(/Item Level\s*(\d{1,3})/i)?.[1] ?? 0) || undefined;
-  const qualityNames = ["poor", "common", "uncommon", "rare", "epic", "legendary", "artifact", "heirloom"];
-  const quality = qualityNames[Number(html.match(/class=["'][^"']*\bq([0-7])\b/i)?.[1])];
+  const name = title ? decodeHtmlText(title) : undefined;
+  const itemHeading = [...html.matchAll(/<b\b[^>]*\bclass=["'][^"']*\bq([0-7])\b[^"']*["'][^>]*>([^<]+)<\/b>/gi)]
+    .find((match) => decodeHtmlText(match[2]).trim() === name);
+  const quality = itemHeading ? qualityNames[Number(itemHeading[1])] : undefined;
+  const tooltip = itemHeading ? html.slice(itemHeading.index + itemHeading[0].length) : "";
   const slotText = html.match(/<th[^>]*>\s*Slot\s*<\/th>\s*<td[^>]*>([^<]+)/i)?.[1]
-    ?? html.match(/<b[^>]*class=["'][^"']*\bq[0-7]\b[^"']*["'][^>]*>.*?<\/b>[\s\S]*?<tr><td[^>]*>([^<]+)/i)?.[1];
+    ?? tooltip.match(/<tr><td[^>]*>([^<]+)/i)?.[1];
   const freeText: Record<string, GearScoreEquipLoc> = {
     "held in off-hand": "INVTYPE_HOLDABLE", "main hand": "INVTYPE_WEAPONMAINHAND", "off hand": "INVTYPE_WEAPONOFFHAND",
     "two-hand": "INVTYPE_2HWEAPON", "one-hand": "INVTYPE_WEAPON", shield: "INVTYPE_SHIELD", ranged: "INVTYPE_RANGED",
@@ -47,7 +55,26 @@ export function parseMetadata(html: string, includeSocketCount: boolean): Metada
   const socketCount = includeSocketCount && title && itemLevel && quality && equipLoc
     ? [...html.matchAll(/class=["'][^"']*\bsocket-(?:meta|red|yellow|blue|prismatic)\b[^"']*["']/gi)].length
     : undefined;
-  return { name: title ? decodeHtmlText(title) : undefined, itemLevel, quality, equipLoc, ...(socketCount !== undefined ? { socketCount } : {}) };
+  return { name, itemLevel, quality, equipLoc, ...(socketCount !== undefined ? { socketCount } : {}) };
+}
+
+/** Read the requested item's own data. The tooltip's q0 phase badge is only a display color. */
+export function parseWowheadMetadata(html: string, id: number): MetadataFields {
+  const match = html.match(new RegExp(String.raw`\$\.extend\(g_items\[${id}\],\s*(\{[^\r\n]*?\})\s*\);`));
+  // Plain tooltip HTML can supply item facts but cannot establish socket count.
+  if (!match) return html.includes("g_items[") ? {} : parseMetadata(html, false);
+  let item: unknown;
+  try { item = JSON.parse(match[1]); }
+  catch { return {}; }
+  if (!record(item) || item.id !== id) return {};
+  const slot = item.slotbak ?? item.slot;
+  return validMetadata({
+    name: item.name,
+    itemLevel: item.level,
+    quality: typeof item.quality === "number" ? qualityNames[item.quality] : undefined,
+    equipLoc: typeof slot === "number" ? inventoryTypes[slot] : undefined,
+    socketCount: record(item.jsonequip) ? item.jsonequip.nsockets ?? 0 : undefined,
+  });
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -62,7 +89,7 @@ export function validMetadata(value: unknown): MetadataFields {
   return {
     ...(name && !/^Item \d+$/.test(name) ? { name } : {}),
     ...(typeof value.itemLevel === "number" && Number.isFinite(value.itemLevel) && value.itemLevel > 0 ? { itemLevel: value.itemLevel } : {}),
-    ...(qualities.has(quality) ? { quality } : {}),
+    ...(qualityNames.includes(quality) ? { quality } : {}),
     ...(typeof value.equipLoc === "string" && equipLocations.has(value.equipLoc) ? { equipLoc: value.equipLoc as GearScoreEquipLoc } : {}),
     ...(typeof value.socketCount === "number" && Number.isInteger(value.socketCount) && value.socketCount >= 0 ? { socketCount: value.socketCount } : {}),
   };
@@ -87,15 +114,15 @@ export async function fetchMetadataFromProviders(
   fetchPage: (url: string) => Promise<string | undefined>,
 ): Promise<MetadataFields> {
   const sources = [
-    { url: `https://wotlk.cavernoftime.com/item=${id}`, includeSocketCount: true },
-    { url: `https://wotlk.wowhead.com/item=${id}`, includeSocketCount: false },
+    { url: `https://wotlk.cavernoftime.com/item=${id}`, parse: (html: string) => parseMetadata(html, true) },
+    { url: `https://wotlk.wowhead.com/item=${id}`, parse: (html: string) => parseWowheadMetadata(html, id) },
   ];
   let result: MetadataFields = {};
-  for (const { url, includeSocketCount } of sources) {
+  for (const { url, parse } of sources) {
     try {
       const html = await fetchPage(url);
       if (html === undefined) continue;
-      result = mergeMetadataSources(result, parseMetadata(html, includeSocketCount));
+      result = mergeMetadataSources(result, parse(html));
       if (completeMetadata(result) && (!requireSocketCount || result.socketCount !== undefined)) break;
     } catch { /* Attempt the next metadata source. */ }
   }
@@ -130,6 +157,8 @@ export class ItemMetadataCache {
           for (const [id, value] of Object.entries(payload.items)) {
             if (!/^\d+$/.test(id) || !record(value)) continue;
             const fields = validMetadata(value);
+            // Legacy entries did not distinguish an item rarity from unrelated page colors.
+            if (payload.version !== CACHE_VERSION) delete fields.quality;
             const fetchedAt = typeof value.fetchedAt === "number" && Number.isFinite(value.fetchedAt) ? value.fetchedAt : 0;
             items[id] = { ...fields, fetchedAt, complete: value.complete !== false && completeMetadata(fields) };
           }
@@ -137,7 +166,7 @@ export class ItemMetadataCache {
       } catch {
         // This contains only reproducible public item facts, never private guild state.
       }
-      return { items };
+      return { version: CACHE_VERSION, items };
     })();
     return this.loadPromise;
   }
@@ -162,7 +191,7 @@ export class ItemMetadataCache {
     return {
       name: entry?.name ?? fallbackName ?? `Item ${id}`,
       itemLevel: entry?.itemLevel ?? 0,
-      quality: entry?.quality ?? "epic",
+      quality: entry?.quality ?? "unknown",
       ...(equipLoc ? { equipLoc } : {}),
       ...(entry?.socketCount !== undefined ? { socketCount: entry.socketCount } : {}),
       fetchedAt: entry?.fetchedAt ?? 0,

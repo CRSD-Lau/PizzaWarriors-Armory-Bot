@@ -13,7 +13,7 @@ for (const [slot, equipLoc] of [
   ["One-Hand", "INVTYPE_WEAPON"], ["Shirt", "INVTYPE_BODY"], ["Tabard", "INVTYPE_TABARD"],
   ["Two-Hand", "INVTYPE_2HWEAPON"], ["Held In Off-hand", "INVTYPE_HOLDABLE"], ["Main Hand", "INVTYPE_WEAPONMAINHAND"],
 ]) {
-  const parsed = parseMetadata(`<title>Fixture&#039;s Item - Item - WotLK</title><b class="q4">Fixture Item</b><span>Item Level 277</span><table><tr><th>Slot</th><td>${slot}</td></tr></table>`, true);
+  const parsed = parseMetadata(`<title>Fixture&#039;s Item - Item - WotLK</title><b class="q4">Fixture&#039;s Item</b><span>Item Level 277</span><table><tr><th>Slot</th><td>${slot}</td></tr></table>`, true);
   assert.equal(parsed.equipLoc, equipLoc, `${slot} must be recognized before caching a complete item`);
   assert.equal(parsed.name, "Fixture's Item");
   assert.ok(completeMetadata(parsed));
@@ -31,6 +31,10 @@ assert.deepEqual(mergeMetadataSources(
 // These HTML strings are inert and never hit either external provider.
 const providerCalls: string[] = [];
 const providerHtml = '<title>Fixture Helm - Item - WotLK</title><b class="q4">Fixture Helm</b><span>Item Level 277</span><table><tr><th>Slot</th><td>Head</td></tr></table><span class="socket-red"></span>';
+const badgeHtml = '<b class="q0">Phase 1</b>' + providerHtml;
+assert.equal(parseMetadata(badgeHtml, true).quality, "epic");
+assert.equal(parseMetadata(badgeHtml.replace(">Fixture Helm</b>", ">Unrelated</b>"), true).quality, undefined);
+
 const cavernUrl = "https://wotlk.cavernoftime.com/item=123";
 const wowheadUrl = "https://wotlk.wowhead.com/item=123";
 const primary = await fetchMetadataFromProviders(123, true, async (url) => {
@@ -59,6 +63,29 @@ const providerPartial = await fetchMetadataFromProviders(123, false, async (url)
 assert.deepEqual(providerCalls, [cavernUrl, wowheadUrl]);
 assert.equal(providerPartial.name, "Primary Helm", "fallback must not overwrite preferred verified data");
 assert.ok(completeMetadata(providerPartial));
+
+const wowhead = await fetchMetadataFromProviders(123, true, async (url) => url === cavernUrl ? undefined :
+  '<span class="q0">Phase 1</span>$.extend(g_items[321], {"id":321,"quality":0});' +
+  '$.extend(g_items[123], {"id":123,"name":"Fixture Helm","level":277,"quality":4,"slotbak":1,"jsonequip":{"nsockets":2}});');
+assert.deepEqual(wowhead, { ...complete, name: "Fixture Helm" });
+const wrongItem = await fetchMetadataFromProviders(123, false, async (url) => url === cavernUrl ? undefined :
+  '$.extend(g_items[123], {"id":321,"quality":4});');
+assert.deepEqual(wrongItem, {});
+
+for (const version of [undefined, 1, 2]) {
+  const persisted: unknown[] = [];
+  let attempts = 0;
+  const cache = new ItemMetadataCache("unused", async () => { attempts++; return {}; }, {
+    now: () => now,
+    read: async () => ({ version, items: { "123": { ...complete, fetchedAt: now } } }),
+    write: async (value) => { persisted.push([value.version, value.items["123"].quality]); },
+  });
+  const item = await cache.get(123);
+  assert.equal(item.quality, version === 2 ? "epic" : "unknown");
+  assert.equal(item.itemLevel, 277);
+  assert.deepEqual(persisted, version === 2 ? [] : [[2, undefined]]);
+  assert.equal(attempts, version === 2 ? 0 : 1);
+}
 
 // A fresh provider response replaces the old zero/default cache rather than being shadowed by it.
 const poisoned = new ItemMetadataCache("unused", async () => complete, {
